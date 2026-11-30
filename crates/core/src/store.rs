@@ -17,7 +17,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{QueryBuilder, Row, SqliteConnection, SqlitePool};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -30,6 +30,20 @@ use crate::settings::SETTING_KEYS;
 
 /// 断流重开的合并窗口：同一房间在这个间隔内重新开播，算作同一场直播的一段，而不是新的一场。
 const LIVE_SESSION_MERGE_MINUTES: i64 = live_broadcasts::LIVE_RECONNECT_MINUTES;
+
+pub(crate) struct LiveRevenueEvent {
+    pub command: &'static str,
+    pub captured_at: DateTime<Utc>,
+    pub name: String,
+    pub uid: Option<String>,
+    pub quantity: Option<i64>,
+    pub raw_price: Option<String>,
+    pub raw_total_coin: Option<i64>,
+    pub coin_type: Option<String>,
+    pub gift_id: Option<i64>,
+    pub guard_level: Option<i64>,
+    pub accounted_cents: i64,
+}
 
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -168,6 +182,25 @@ ON live_youtube_chat_events(session_id, captured_at, message_id);
 
 CREATE INDEX IF NOT EXISTS idx_live_youtube_chat_events_session_author
 ON live_youtube_chat_events(session_id, author_channel_id);
+
+CREATE TABLE IF NOT EXISTS live_revenue_events (
+    id INTEGER PRIMARY KEY,
+    live_session_id INTEGER NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+    command TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    name TEXT NOT NULL,
+    uid TEXT,
+    quantity INTEGER,
+    raw_price TEXT,
+    raw_total_coin INTEGER,
+    coin_type TEXT,
+    gift_id INTEGER,
+    guard_level INTEGER,
+    accounted_cents INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_live_revenue_events_session
+ON live_revenue_events(live_session_id, id);
 
 CREATE TABLE IF NOT EXISTS linked_accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3885,6 +3918,16 @@ impl SqliteStore {
         id: i64,
         stats: &LiveSessionStats,
     ) -> AppResult<()> {
+        self.update_live_session_stats_with_revenue(id, stats, &[])
+            .await
+    }
+
+    pub(crate) async fn update_live_session_stats_with_revenue(
+        &self,
+        id: i64,
+        stats: &LiveSessionStats,
+        events: &[LiveRevenueEvent],
+    ) -> AppResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let updated = sqlx::query(
             "UPDATE live_sessions
@@ -3935,8 +3978,13 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() > 0 {
+            Self::insert_live_revenue_events(&mut tx, id, events).await?;
             self.emit_live_session_change(&mut tx, id, "upsert", SyncActor::collector())
                 .await?;
+        } else if !events.is_empty() {
+            return Err(AppError::not_found(format!(
+                "待写入营收明细的直播场次 {id} 已关闭或删除"
+            )));
         }
         tx.commit().await?;
         Ok(())
@@ -3947,6 +3995,17 @@ impl SqliteStore {
         id: i64,
         ended_at: DateTime<Utc>,
         stats: &LiveSessionStats,
+    ) -> AppResult<()> {
+        self.finish_live_session_with_revenue(id, ended_at, stats, &[])
+            .await
+    }
+
+    pub(crate) async fn finish_live_session_with_revenue(
+        &self,
+        id: i64,
+        ended_at: DateTime<Utc>,
+        stats: &LiveSessionStats,
+        events: &[LiveRevenueEvent],
     ) -> AppResult<()> {
         let ended = ended_at.to_rfc3339();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -3981,12 +4040,49 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() > 0 {
+            Self::insert_live_revenue_events(&mut tx, id, events).await?;
             self.emit_live_session_change(&mut tx, id, "upsert", SyncActor::collector())
                 .await?;
+        } else if !events.is_empty() {
+            return Err(AppError::not_found(format!(
+                "待写入营收明细的直播场次 {id} 已关闭或删除"
+            )));
         }
         tx.commit().await?;
         Ok(())
     }
+
+    async fn insert_live_revenue_events(
+        conn: &mut SqliteConnection,
+        session_id: i64,
+        events: &[LiveRevenueEvent],
+    ) -> AppResult<()> {
+        // 64 rows keep the 12 bind parameters per row below SQLite's classic 999 limit.
+        for chunk in events.chunks(64) {
+            let mut query = QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO live_revenue_events
+                 (live_session_id, command, captured_at, name, uid, quantity, raw_price,
+                  raw_total_coin, coin_type, gift_id, guard_level, accounted_cents) ",
+            );
+            query.push_values(chunk, |mut row, event| {
+                row.push_bind(session_id)
+                    .push_bind(event.command)
+                    .push_bind(event.captured_at.to_rfc3339())
+                    .push_bind(event.name.as_str())
+                    .push_bind(event.uid.as_deref())
+                    .push_bind(event.quantity)
+                    .push_bind(event.raw_price.as_deref())
+                    .push_bind(event.raw_total_coin)
+                    .push_bind(event.coin_type.as_deref())
+                    .push_bind(event.gift_id)
+                    .push_bind(event.guard_level)
+                    .push_bind(event.accounted_cents);
+            });
+            query.build().persistent(false).execute(&mut *conn).await?;
+        }
+        Ok(())
+    }
+
     pub async fn latest_open_live_session(
         &self,
         streamer_id: i64,

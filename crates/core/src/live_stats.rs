@@ -27,9 +27,12 @@ use crate::error::{AppError, AppResult};
 #[cfg(test)]
 use crate::models::Platform;
 use crate::models::{LiveSession, LiveSessionStats};
-use crate::store::SqliteStore;
+use crate::store::{LiveRevenueEvent, SqliteStore};
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+const REVENUE_FLUSH_THRESHOLD: usize = 1024;
+const REVENUE_FLUSH_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_PENDING_REVENUE_EVENTS: usize = 16_384;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
@@ -162,6 +165,8 @@ struct CollectorStats {
     interactive_users: BoundedSet,
     paid_users: BoundedSet,
     dedup: BoundedSet,
+    pending_revenue_events: Vec<LiveRevenueEvent>,
+    revenue_event_overflow: bool,
     data_degraded: bool,
     connection_established: bool,
     has_connected_once: bool,
@@ -188,6 +193,8 @@ impl Default for CollectorStats {
             interactive_users: BoundedSet::new(MAX_TRACKED_USERS, USER_TRACKING_TTL),
             paid_users: BoundedSet::new(MAX_TRACKED_USERS, USER_TRACKING_TTL),
             dedup: BoundedSet::new(MAX_DEDUP_EVENTS, EVENT_DEDUP_TTL),
+            pending_revenue_events: Vec::new(),
+            revenue_event_overflow: false,
             data_degraded: false,
             connection_established: false,
             has_connected_once: false,
@@ -227,6 +234,49 @@ impl CollectorStats {
             && received.elapsed() <= LIVE_SOCKET_IDLE_TIMEOUT
             && observed_at <= sampled_at)
             .then_some((observed_at, count))
+    }
+
+    fn record_revenue(&mut self, event: LiveRevenueEvent) {
+        if self.pending_revenue_events.len() >= MAX_PENDING_REVENUE_EVENTS {
+            if !self.revenue_event_overflow {
+                tracing::warn!("直播营收明细缓冲区已满，本场后续可能缺少部分明细");
+            }
+            self.revenue_event_overflow = true;
+            self.data_degraded = true;
+            return;
+        }
+        self.pending_revenue_events.push(event);
+    }
+
+    async fn persist(
+        &mut self,
+        store: &SqliteStore,
+        session_id: i64,
+        quality: &str,
+        state: &str,
+        ended_at: Option<DateTime<Utc>>,
+    ) -> AppResult<()> {
+        let snapshot = self.snapshot(quality, state);
+        if let Some(ended_at) = ended_at {
+            store
+                .finish_live_session_with_revenue(
+                    session_id,
+                    ended_at,
+                    &snapshot,
+                    &self.pending_revenue_events,
+                )
+                .await?;
+        } else {
+            store
+                .update_live_session_stats_with_revenue(
+                    session_id,
+                    &snapshot,
+                    &self.pending_revenue_events,
+                )
+                .await?;
+        }
+        self.pending_revenue_events.clear();
+        Ok(())
     }
 
     fn snapshot(&self, quality: &str, state: &str) -> LiveSessionStats {
@@ -382,15 +432,11 @@ async fn run_collector(
                 if token.is_current() {
                     save_online_checkpoint(&store, session.id, &mut stats, ended_at, "finished")
                         .await;
-                    if let Err(error) = store
-                        .finish_live_session(
-                            session.id,
-                            ended_at,
-                            &stats.snapshot(quality, "finished"),
-                        )
+                    if let Err(error) = stats
+                        .persist(&store, session.id, quality, "finished", Some(ended_at))
                         .await
                     {
-                        tracing::warn!(%error, session_id = session.id, "保存直播数据失败");
+                        tracing::warn!(%error, session_id = session.id, pending_revenue_events = stats.pending_revenue_events.len(), "保存直播数据失败");
                     }
                 }
                 return;
@@ -419,11 +465,8 @@ async fn run_collector(
                         "reconnecting",
                     )
                     .await;
-                    if let Err(store_error) = store
-                        .update_live_session_stats(
-                            session.id,
-                            &stats.snapshot("partial", "reconnecting"),
-                        )
+                    if let Err(store_error) = stats
+                        .persist(&store, session.id, "partial", "reconnecting", None)
                         .await
                     {
                         tracing::warn!(%store_error, session_id = session.id, "保存直播采集断点失败");
@@ -451,13 +494,12 @@ async fn run_collector(
                                 &store, session.id, &mut stats, ended_at, "finished",
                             )
                             .await;
-                            let _ = store
-                                .finish_live_session(
-                                    session.id,
-                                    ended_at,
-                                    &stats.snapshot(quality, "finished"),
-                                )
-                                .await;
+                            if let Err(error) = stats
+                                .persist(&store, session.id, quality, "finished", Some(ended_at))
+                                .await
+                            {
+                                tracing::warn!(%error, session_id = session.id, pending_revenue_events = stats.pending_revenue_events.len(), "保存直播数据失败");
+                            }
                         }
                         return;
                     }
@@ -583,6 +625,7 @@ async fn collect_once(
         heartbeat.tick().await;
         checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         checkpoint.tick().await;
+        let mut last_revenue_flush = Instant::now();
 
         loop {
             tokio::select! {
@@ -628,10 +671,8 @@ async fn collect_once(
                         return CollectResult::Disconnected("直播采集任务已过期".to_owned());
                     }
                     save_online_checkpoint(store, session.id, stats, Utc::now(), "active").await;
-                    if let Err(error) = store.update_live_session_stats(
-                        session.id,
-                        &stats.snapshot("collecting", "active"),
-                    ).await {
+                    last_revenue_flush = Instant::now();
+                    if let Err(error) = stats.persist(store, session.id, "collecting", "active", None).await {
                         tracing::warn!(%error, session_id = session.id, "保存直播统计检查点失败");
                     }
                 }
@@ -682,6 +723,20 @@ async fn collect_once(
                         }
                         _ => {}
                     }
+                }
+            }
+            if stats.pending_revenue_events.len() >= REVENUE_FLUSH_THRESHOLD
+                && last_revenue_flush.elapsed() >= REVENUE_FLUSH_MIN_INTERVAL
+            {
+                if !collector_token.is_current() {
+                    return CollectResult::Disconnected("直播采集任务已过期".to_owned());
+                }
+                last_revenue_flush = Instant::now();
+                if let Err(error) = stats
+                    .persist(store, session.id, "collecting", "active", None)
+                    .await
+                {
+                    tracing::warn!(%error, session_id = session.id, "保存直播营收明细批次失败");
                 }
             }
         }
@@ -1039,14 +1094,15 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
         "SEND_GIFT" => {
             add_gift(
                 stats,
+                "SEND_GIFT",
                 event_sender_uid(data),
                 data.get("giftId").and_then(Value::as_i64).unwrap_or(0),
                 data.get("giftName")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
-                data.get("num").and_then(Value::as_i64).unwrap_or(1),
-                data.get("price").and_then(Value::as_i64).unwrap_or(0),
-                data.get("total_coin").and_then(Value::as_i64).unwrap_or(0),
+                data.get("num").and_then(Value::as_i64),
+                data.get("price").and_then(Value::as_i64),
+                data.get("total_coin").and_then(Value::as_i64),
                 data.get("coin_type")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
@@ -1070,10 +1126,11 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
             for gift in gifts {
                 add_gift(
                     stats,
+                    "SEND_GIFT_V2",
                     Some(gift.uid.to_string()),
                     gift.gift_id,
                     &gift.gift_name,
-                    gift.num,
+                    Some(gift.num),
                     gift.price,
                     gift.total_coin,
                     &gift.coin_type,
@@ -1119,6 +1176,7 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                 }
                 None => 0,
             };
+            let previous_cents = stats.super_chat_revenue_cents;
             if cents > 0 {
                 stats.revenue_cents = stats.revenue_cents.saturating_add(cents);
                 stats.super_chat_revenue_cents =
@@ -1129,6 +1187,21 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                     stats.data_degraded = true;
                 }
             }
+            stats.record_revenue(LiveRevenueEvent {
+                command: "SUPER_CHAT_MESSAGE",
+                captured_at: Utc::now(),
+                name: "醒目留言".to_owned(),
+                uid: uid.as_deref().map(|uid| audit_text(uid, 128)),
+                quantity: Some(1),
+                raw_price: amount_value
+                    .filter(|price| price.is_number())
+                    .map(Value::to_string),
+                raw_total_coin: None,
+                coin_type: None,
+                gift_id: None,
+                guard_level: None,
+                accounted_cents: stats.super_chat_revenue_cents - previous_cents,
+            });
         }
         "GUARD_BUY" => {
             let uid = event_sender_uid(data);
@@ -1161,6 +1234,7 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                 stats.data_degraded = true;
             }
             let cents = raw_guard_price.unwrap_or(0).max(0) / 10;
+            let previous_cents = stats.guard_revenue_cents;
             if cents > 0 {
                 stats.revenue_cents = stats.revenue_cents.saturating_add(cents);
                 stats.guard_revenue_cents = stats.guard_revenue_cents.saturating_add(cents);
@@ -1170,6 +1244,32 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                     stats.data_degraded = true;
                 }
             }
+            let guard_level = data.get("guard_level").and_then(Value::as_i64);
+            let name = data
+                .get("gift_name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(match guard_level {
+                    Some(1) => "总督",
+                    Some(2) => "提督",
+                    Some(3) => "舰长",
+                    _ => "大航海",
+                });
+            stats.record_revenue(LiveRevenueEvent {
+                command: "GUARD_BUY",
+                captured_at: Utc::now(),
+                name: audit_text(name, 512),
+                uid: uid.as_deref().map(|uid| audit_text(uid, 128)),
+                quantity: data.get("num").and_then(Value::as_i64),
+                raw_price: guard_price_value
+                    .filter(|price| price.is_number())
+                    .map(Value::to_string),
+                raw_total_coin: None,
+                coin_type: None,
+                gift_id: data.get("gift_id").and_then(Value::as_i64),
+                guard_level,
+                accounted_cents: stats.guard_revenue_cents - previous_cents,
+            });
         }
         _ => {}
     }
@@ -1178,18 +1278,22 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
 #[allow(clippy::too_many_arguments)]
 fn add_gift(
     stats: &mut CollectorStats,
+    command: &'static str,
     uid: Option<String>,
     gift_id: i64,
     gift_name: &str,
-    num: i64,
-    price: i64,
-    total_coin: i64,
+    raw_quantity: Option<i64>,
+    raw_price: Option<i64>,
+    raw_total_coin: Option<i64>,
     coin_type: &str,
     tid: &str,
     timestamp: i64,
 ) {
     let uid = normalize_uid(uid.as_deref());
     let user_key = uid.as_deref().unwrap_or("anonymous");
+    let num = raw_quantity.unwrap_or(1);
+    let price = raw_price.unwrap_or(0);
+    let total_coin = raw_total_coin.unwrap_or(0);
     let key = if tid.trim().is_empty() {
         format!("gift:{user_key}:{gift_id}:{num}:{timestamp}:{price}:{gift_name}")
     } else {
@@ -1231,6 +1335,7 @@ fn add_gift(
     } else {
         coins / 10
     };
+    let previous_cents = stats.gift_revenue_cents;
     if cents > 0 {
         stats.revenue_cents = stats.revenue_cents.saturating_add(cents);
         stats.gift_revenue_cents = stats.gift_revenue_cents.saturating_add(cents);
@@ -1240,6 +1345,28 @@ fn add_gift(
             stats.data_degraded = true;
         }
     }
+    stats.record_revenue(LiveRevenueEvent {
+        command,
+        captured_at: Utc::now(),
+        name: audit_text(gift_name, 512),
+        uid: uid.as_deref().map(|uid| audit_text(uid, 128)),
+        quantity: raw_quantity,
+        raw_price: raw_price.map(|price| price.to_string()),
+        raw_total_coin,
+        coin_type: (!coin_type.is_empty()).then(|| audit_text(coin_type, 32)),
+        gift_id: (gift_id != 0).then_some(gift_id),
+        guard_level: None,
+        accounted_cents: stats.gift_revenue_cents - previous_cents,
+    });
+}
+
+// A pending batch must stay bounded even when event strings are unusually large.
+fn audit_text(value: &str, max_bytes: usize) -> String {
+    let mut end = value.len().min(max_bytes);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
 }
 
 fn event_sender_uid(data: &Value) -> Option<String> {
@@ -1327,8 +1454,8 @@ struct GiftV2 {
     gift_id: i64,
     gift_name: String,
     num: i64,
-    price: i64,
-    total_coin: i64,
+    price: Option<i64>,
+    total_coin: Option<i64>,
     coin_type: String,
     tid: String,
     timestamp: i64,
@@ -1475,16 +1602,16 @@ fn optional_protobuf_i64(
     fields: &HashMap<u32, Vec<ProtoValue>>,
     id: u32,
     label: &str,
-) -> AppResult<i64> {
+) -> AppResult<Option<i64>> {
     let Some(value) = field_varint(fields, id)? else {
-        return Ok(0);
+        return Ok(None);
     };
     if value > i64::MAX as u64 {
         return Err(AppError::validation(format!(
             "SEND_GIFT_V2 {label}超出范围"
         )));
     }
-    Ok(value as i64)
+    Ok(Some(value as i64))
 }
 
 fn decode_send_gift_v2(pb: &str) -> AppResult<Vec<GiftV2>> {
@@ -1515,7 +1642,7 @@ fn decode_send_gift_v2(pb: &str) -> AppResult<Vec<GiftV2>> {
         let num = required_protobuf_i64(&fields, 3, "礼物数量")?;
         let price = optional_protobuf_i64(&fields, 5, "礼物单价")?;
         let total_coin = optional_protobuf_i64(&fields, 7, "礼物总价")?;
-        let timestamp = optional_protobuf_i64(&fields, 10, "礼物时间")?;
+        let timestamp = optional_protobuf_i64(&fields, 10, "礼物时间")?.unwrap_or(0);
         if field_varint(&fields, 14)?.unwrap_or(0) > i64::MAX as u64 {
             return Err(AppError::validation("SEND_GIFT_V2 连击总价超出范围"));
         }
@@ -1892,6 +2019,7 @@ mod tests {
         );
         assert_eq!(stats.revenue_cents, 100);
         assert_eq!(stats.paid_user_count, 0);
+        assert_eq!(stats.pending_revenue_events[0].uid, None);
         assert_eq!(
             stats.snapshot("complete", "finished").data_quality,
             "partial"
@@ -1923,6 +2051,13 @@ mod tests {
         assert_eq!(stats.revenue_cents, 100);
         assert_eq!(stats.interactive_user_count, 1);
         assert_eq!(stats.paid_user_count, 1);
+        assert_eq!(stats.pending_revenue_events.len(), 1);
+        let saved = &stats.pending_revenue_events[0];
+        assert_eq!(saved.name, "gift");
+        assert_eq!(saved.uid.as_deref(), Some("7"));
+        assert_eq!(saved.raw_price.as_deref(), Some("500"));
+        assert_eq!(saved.raw_total_coin, Some(1000));
+        assert_eq!(saved.accounted_cents, 100);
     }
 
     #[test]
@@ -1949,6 +2084,10 @@ mod tests {
         assert_eq!(stats.revenue_cents, 3100);
         assert_eq!(stats.interactive_user_count, 2);
         assert_eq!(stats.paid_user_count, 2);
+        assert_eq!(stats.pending_revenue_events.len(), 2);
+        assert_eq!(stats.pending_revenue_events[0].accounted_cents, 3000);
+        assert_eq!(stats.pending_revenue_events[1].name, "舰长");
+        assert_eq!(stats.pending_revenue_events[1].accounted_cents, 100);
     }
 
     #[test]
@@ -2005,13 +2144,130 @@ mod tests {
         write_bytes_field(8, b"gold", &mut gift);
         write_bytes_field(9, b"gift-tid", &mut gift);
         write_varint_field(10, 1700000000, &mut gift);
-        let gifts = decode_send_gift_v2(&gift_v2_payload(&gift)).expect("valid gift");
+        let pb = gift_v2_payload(&gift);
+        let gifts = decode_send_gift_v2(&pb).expect("valid gift");
         assert_eq!(gifts.len(), 1);
         assert_eq!(gifts[0].uid, 42);
         assert_eq!(gifts[0].gift_id, 1);
         assert_eq!(gifts[0].num, 2);
-        assert_eq!(gifts[0].total_coin, 200);
+        assert_eq!(gifts[0].total_coin, Some(200));
         assert_eq!(gifts[0].tid, "gift-tid");
+
+        let mut stats = CollectorStats::default();
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({
+                "cmd": "SEND_GIFT_V2", "data": {"pb": pb}
+            }),
+        );
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({
+                "cmd": "SEND_GIFT", "data": {"tid": "gift-tid"}
+            }),
+        );
+        assert_eq!(stats.pending_revenue_events.len(), 1);
+        let saved = &stats.pending_revenue_events[0];
+        assert_eq!(saved.command, "SEND_GIFT_V2");
+        assert_eq!(saved.name, "小心心");
+        assert_eq!(saved.raw_price.as_deref(), Some("100"));
+        assert_eq!(saved.accounted_cents, 20);
+    }
+
+    #[tokio::test]
+    async fn revenue_details_commit_and_retry_with_session_totals() {
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_subscription(&AddSubscription {
+                mid: "42".to_owned(),
+                name: Some("test".to_owned()),
+                avatar_url: None,
+                room_id: Some("123".to_owned()),
+                aliases: None,
+                schedule_enabled: false,
+                live_notify_enabled: false,
+                live_stats_enabled: true,
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let session = store
+            .ensure_live_session(streamer.id, "123", "test", "live", None, now, now)
+            .await
+            .unwrap();
+        let mut stats = CollectorStats::default();
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({
+                "cmd": "GUARD_BUY", "data": {"uid": 42, "guard_level": 3, "price": 1900}
+            }),
+        );
+        sqlx::query(
+            "CREATE TRIGGER reject_live_revenue BEFORE INSERT ON live_revenue_events
+                     BEGIN SELECT RAISE(ABORT, 'revenue details rejected'); END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(stats
+            .persist(&store, session.id, "collecting", "active", None)
+            .await
+            .is_err());
+        assert_eq!(stats.pending_revenue_events.len(), 1);
+        assert_eq!(
+            store
+                .get_live_session(session.id)
+                .await
+                .unwrap()
+                .revenue_cents,
+            0
+        );
+        sqlx::query("DROP TRIGGER reject_live_revenue")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        stats
+            .persist(&store, session.id, "collecting", "active", None)
+            .await
+            .unwrap();
+        assert!(stats.pending_revenue_events.is_empty());
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({
+                "cmd": "SEND_GIFT", "data": {
+                    "giftId": 1, "giftName": "免费礼物", "price": 1000, "coin_type": "silver"
+                }
+            }),
+        );
+        stats
+            .persist(&store, session.id, "complete", "finished", Some(Utc::now()))
+            .await
+            .unwrap();
+        assert!(stats.pending_revenue_events.is_empty());
+        let saved = store.get_live_session(session.id).await.unwrap();
+        assert!(saved.ended_at.is_some());
+        assert_eq!(saved.revenue_cents, 190);
+        let rows: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+            "SELECT name, uid, raw_price, accounted_cents FROM live_revenue_events
+             WHERE live_session_id = ? ORDER BY id",
+        )
+        .bind(session.id)
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "舰长".to_owned(),
+                    Some("42".to_owned()),
+                    Some("1900".to_owned()),
+                    190
+                ),
+                ("免费礼物".to_owned(), None, Some("1000".to_owned()), 0),
+            ]
+        );
     }
 
     #[test]

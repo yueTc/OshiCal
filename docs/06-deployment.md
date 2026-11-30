@@ -270,6 +270,24 @@ sqlite3 $backup "PRAGMA integrity_check;"
 
 如果无法使用 SQLite 备份工具，必须先正常停止服务并确认 `.db-wal`、`.db-shm` 已不存在，再复制主 `.db`。裸复制活动数据库主文件可能丢失 WAL 中的数据。
 
+### 查询直播营收明细
+
+启用直播数据采集后，服务端和本地采集客户端将普通礼物、大航海、醒目留言按场次写入 `live_revenue_events`。客户端连接服务端时，明细在服务端数据库中查询。服务端数据库位置取 `OSHICAL_DB_PATH`（默认 `./data/oshical.db`），本地客户端使用应用数据目录内的 `oshical.db`。
+
+用 SQLite 只读打开采集端数据库，将下方的 `:session_id` 绑定为场次 ID，或直接替换为该 ID。
+
+```sql
+SELECT captured_at, command, name, uid, quantity, raw_price, raw_total_coin,
+       coin_type, guard_level, accounted_cents
+FROM live_revenue_events
+WHERE live_session_id = :session_id
+ORDER BY id;
+```
+
+`raw_price` 保存平台上报的数值文本，醒目留言以元计，普通礼物和大航海保留其原始单位。`accounted_cents` 是程序计入对应类别营收的金额，单位为分。平台未提供可用 UID 时保存 `NULL`，银瓜子等计入金额为零的礼物也有记录。可用 `command = 'GUARD_BUY' AND guard_level = 3 AND accounted_cents = 190` 筛出计入 1.90 元的舰长事件。判断是否来自舰长红包或核实用户实付，还需对应的红包或订单凭据。
+
+明细从采集端升级后开始积累。
+
 ## 5. 回滚
 
 1. 停止容器或服务端进程。
