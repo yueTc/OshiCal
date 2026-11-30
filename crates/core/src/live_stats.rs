@@ -2179,6 +2179,10 @@ mod tests {
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
             .add_subscription(&AddSubscription {
+                platform: Platform::Bilibili,
+                handle: None,
+                profile_url: None,
+                uploads_playlist_id: None,
                 mid: "42".to_owned(),
                 name: Some("test".to_owned()),
                 avatar_url: None,
