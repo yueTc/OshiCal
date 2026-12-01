@@ -27,7 +27,7 @@ use crate::error::{AppError, AppResult};
 #[cfg(test)]
 use crate::models::Platform;
 use crate::models::{LiveSession, LiveSessionStats};
-use crate::store::{LiveRevenueEvent, SqliteStore};
+use crate::store::{GuardRevenueDetails, LiveRevenueEvent, SqliteStore};
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 const REVENUE_FLUSH_THRESHOLD: usize = 1024;
@@ -1201,6 +1201,7 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                 gift_id: None,
                 guard_level: None,
                 accounted_cents: stats.super_chat_revenue_cents - previous_cents,
+                guard_details: None,
             });
         }
         "GUARD_BUY" => {
@@ -1217,7 +1218,9 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                     .unwrap_or_default(),
                 data.get("price").and_then(Value::as_i64).unwrap_or(0)
             );
-            if !mark_unique_event(stats, key) {
+            let counted = mark_unique_event(stats, key);
+            if !counted {
+                stats.record_revenue(guard_revenue_event("GUARD_BUY", data, uid, Some(false), 0));
                 return;
             }
             stats.guard_count = stats.guard_count.saturating_add(1);
@@ -1244,35 +1247,108 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                     stats.data_degraded = true;
                 }
             }
-            let guard_level = data.get("guard_level").and_then(Value::as_i64);
-            let name = data
-                .get("gift_name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or(match guard_level {
-                    Some(1) => "总督",
-                    Some(2) => "提督",
-                    Some(3) => "舰长",
-                    _ => "大航海",
-                });
-            stats.record_revenue(LiveRevenueEvent {
-                command: "GUARD_BUY",
-                captured_at: Utc::now(),
-                name: audit_text(name, 512),
-                uid: uid.as_deref().map(|uid| audit_text(uid, 128)),
-                quantity: data.get("num").and_then(Value::as_i64),
-                raw_price: guard_price_value
-                    .filter(|price| price.is_number())
-                    .map(Value::to_string),
-                raw_total_coin: None,
-                coin_type: None,
-                gift_id: data.get("gift_id").and_then(Value::as_i64),
-                guard_level,
-                accounted_cents: stats.guard_revenue_cents - previous_cents,
-            });
+            stats.record_revenue(guard_revenue_event(
+                "GUARD_BUY",
+                data,
+                uid,
+                Some(true),
+                stats.guard_revenue_cents - previous_cents,
+            ));
         }
+        "USER_TOAST_MSG" => stats.record_revenue(guard_revenue_event(
+            "USER_TOAST_MSG",
+            data,
+            event_sender_uid(data),
+            None,
+            0,
+        )),
+        "USER_TOAST_MSG_V2" => stats.record_revenue(guard_revenue_event(
+            "USER_TOAST_MSG_V2",
+            data,
+            event_sender_uid(data),
+            None,
+            0,
+        )),
         _ => {}
     }
+}
+
+fn guard_revenue_event(
+    command: &'static str,
+    data: &Value,
+    uid: Option<String>,
+    counted: Option<bool>,
+    accounted_cents: i64,
+) -> LiveRevenueEvent {
+    let (guard, pay) = if command == "USER_TOAST_MSG_V2" {
+        (
+            data.get("guard_info").unwrap_or(&Value::Null),
+            data.get("pay_info").unwrap_or(&Value::Null),
+        )
+    } else {
+        (data, data)
+    };
+    let guard_level = guard.get("guard_level").and_then(audit_integer);
+    let name = [data.get("gift_name"), guard.get("role_name")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|name| !name.trim().is_empty())
+        .unwrap_or(match guard_level {
+            Some(1) => "总督",
+            Some(2) => "提督",
+            Some(3) => "舰长",
+            _ => "大航海",
+        });
+    let payflow_id = [pay.get("payflow_id"), data.get("payflow_id")]
+        .into_iter()
+        .flatten()
+        .filter_map(value_to_string)
+        .find_map(|id| {
+            let id = id.trim();
+            // A clipped ID could create a false match.
+            (!id.is_empty() && id != "0" && id.len() <= 128).then(|| id.to_owned())
+        });
+    LiveRevenueEvent {
+        command,
+        captured_at: Utc::now(),
+        name: audit_text(name, 512),
+        uid: uid.filter(|uid| uid.len() <= 128),
+        quantity: pay.get("num").and_then(audit_integer),
+        raw_price: pay.get("price").and_then(|price| {
+            price
+                .as_str()
+                .map(|value| audit_text(value, 128))
+                .or_else(|| price.is_number().then(|| price.to_string()))
+        }),
+        raw_total_coin: pay.get("total_coin").and_then(audit_integer),
+        coin_type: None,
+        gift_id: data.get("gift_id").and_then(audit_integer),
+        guard_level,
+        accounted_cents,
+        guard_details: Some(GuardRevenueDetails {
+            start_time: guard.get("start_time").and_then(audit_integer),
+            timestamp: data.get("timestamp").and_then(audit_integer),
+            payflow_id,
+            source: data
+                .pointer("/option/source")
+                .or_else(|| data.get("source"))
+                .and_then(audit_integer),
+            op_type: guard
+                .get("op_type")
+                .or_else(|| data.get("op_type"))
+                .and_then(audit_integer),
+            unit: pay
+                .get("unit")
+                .and_then(Value::as_str)
+                .map(|unit| audit_text(unit, 32)),
+            counted,
+        }),
+    }
+}
+
+fn audit_integer(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1357,6 +1433,7 @@ fn add_gift(
         gift_id: (gift_id != 0).then_some(gift_id),
         guard_level: None,
         accounted_cents: stats.gift_revenue_cents - previous_cents,
+        guard_details: None,
     });
 }
 
@@ -2084,10 +2161,75 @@ mod tests {
         assert_eq!(stats.revenue_cents, 3100);
         assert_eq!(stats.interactive_user_count, 2);
         assert_eq!(stats.paid_user_count, 2);
-        assert_eq!(stats.pending_revenue_events.len(), 2);
+        assert_eq!(stats.pending_revenue_events.len(), 3);
         assert_eq!(stats.pending_revenue_events[0].accounted_cents, 3000);
         assert_eq!(stats.pending_revenue_events[1].name, "舰长");
         assert_eq!(stats.pending_revenue_events[1].accounted_cents, 100);
+        assert_eq!(stats.pending_revenue_events[2].accounted_cents, 0);
+        assert_eq!(
+            stats.pending_revenue_events[2]
+                .guard_details
+                .as_ref()
+                .unwrap()
+                .counted,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn guard_toasts_preserve_reported_values_without_affecting_totals() {
+        let mut stats = CollectorStats::default();
+        for event in [
+            serde_json::json!({
+                "cmd": "USER_TOAST_MSG",
+                "data": {"uid": 42, "guard_level": 3, "start_time": 123, "op_type": 3,
+                         "num": 1, "unit": "月", "price": 138000, "payflow_id": "flow-v1"}
+            }),
+            serde_json::json!({
+                "cmd": "USER_TOAST_MSG_V2",
+                "data": {
+                    "uid": 0, "sender_uinfo": {"uid": 42}, "option": {"source": 2},
+                    "guard_info": {"guard_level": 3, "start_time": 456},
+                    "pay_info": {"num": 2, "unit": "月", "price": "168000", "payflow_id": "flow-v2"}
+                }
+            }),
+            serde_json::json!({
+                "cmd": "USER_TOAST_MSG_V2",
+                "data": {"receiver_uinfo": {"uid": 42}, "pay_info": {"payflow_id": "0"}}
+            }),
+        ] {
+            parse_live_message(&mut stats, &event);
+        }
+
+        assert_eq!(stats.guard_count, 0);
+        assert_eq!(stats.guard_revenue_cents, 0);
+        assert_eq!(stats.revenue_cents, 0);
+        assert_eq!(stats.paid_user_count, 0);
+        assert_eq!(stats.interactive_user_count, 0);
+        assert_eq!(stats.pending_revenue_events.len(), 3);
+        let [old, new, incomplete] = stats.pending_revenue_events.as_slice() else {
+            unreachable!();
+        };
+        assert_eq!(old.name, "舰长");
+        assert_eq!(old.raw_price.as_deref(), Some("138000"));
+        assert_eq!(old.quantity, Some(1));
+        let old_details = old.guard_details.as_ref().unwrap();
+        assert_eq!(old_details.payflow_id.as_deref(), Some("flow-v1"));
+        assert_eq!(old_details.op_type, Some(3));
+        assert_eq!(new.uid.as_deref(), Some("42"));
+        assert_eq!(new.guard_level, Some(3));
+        assert_eq!(new.raw_price.as_deref(), Some("168000"));
+        assert_eq!(new.quantity, Some(2));
+        let new_details = new.guard_details.as_ref().unwrap();
+        assert_eq!(new_details.start_time, Some(456));
+        assert_eq!(new_details.payflow_id.as_deref(), Some("flow-v2"));
+        assert_eq!(new_details.source, Some(2));
+        assert_eq!(new_details.unit.as_deref(), Some("月"));
+        assert_eq!(new_details.counted, None);
+        assert_eq!(incomplete.uid, None);
+        assert_eq!(incomplete.raw_price, None);
+        assert_eq!(incomplete.guard_level, None);
+        assert_eq!(incomplete.guard_details.as_ref().unwrap().payflow_id, None);
     }
 
     #[test]
@@ -2272,6 +2414,123 @@ mod tests {
                 ("免费礼物".to_owned(), None, Some("1000".to_owned()), 0),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn guard_reconciliation_uses_saved_messages_across_checkpoints() {
+        use sqlx::Row;
+
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_subscription(&AddSubscription {
+                platform: Platform::Bilibili,
+                handle: None,
+                profile_url: None,
+                uploads_playlist_id: None,
+                mid: "42".to_owned(),
+                name: Some("test".to_owned()),
+                avatar_url: None,
+                room_id: Some("123".to_owned()),
+                aliases: None,
+                schedule_enabled: false,
+                live_notify_enabled: false,
+                live_stats_enabled: true,
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let session = store
+            .ensure_live_session(streamer.id, "123", "test", "live", None, now, now)
+            .await
+            .unwrap();
+        let mut stats = CollectorStats::default();
+        let toast = serde_json::json!({
+            "cmd": "USER_TOAST_MSG_V2",
+            "data": {
+                "sender_uinfo": {"uid": 42}, "guard_info": {"guard_level": 3, "start_time": 1},
+                "pay_info": {"num": 1, "price": 138000, "payflow_id": "flow-a"}
+            }
+        });
+        parse_live_message(&mut stats, &toast);
+        stats
+            .persist(&store, session.id, "collecting", "active", None)
+            .await
+            .unwrap();
+
+        parse_live_message(&mut stats, &toast);
+        for event in [
+            serde_json::json!({"cmd": "GUARD_BUY", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 2,
+                "price": 198000, "payflow_id": "flow-a"
+            }}),
+            serde_json::json!({"cmd": "GUARD_BUY", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 3, "price": 1900
+            }}),
+            serde_json::json!({"cmd": "USER_TOAST_MSG", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 3, "price": 1900
+            }}),
+            serde_json::json!({"cmd": "GUARD_BUY", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 4, "price": 198000
+            }}),
+            serde_json::json!({"cmd": "USER_TOAST_MSG", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 4, "price": 168000
+            }}),
+            serde_json::json!({"cmd": "USER_TOAST_MSG", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 4, "price": 138000
+            }}),
+            serde_json::json!({"cmd": "USER_TOAST_MSG", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 5, "price": 138000
+            }}),
+        ] {
+            parse_live_message(&mut stats, &event);
+        }
+        stats
+            .persist(&store, session.id, "complete", "finished", Some(Utc::now()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_live_session(session.id)
+                .await
+                .unwrap()
+                .revenue_cents,
+            39_790
+        );
+
+        let rows = sqlx::query(include_str!("../../../docs/guard-reconciliation.sql"))
+            .bind(session.id)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+        let statuses: Vec<String> = rows.iter().map(|row| row.get("match_status")).collect();
+        assert_eq!(
+            statuses,
+            [
+                "matched_payflow",
+                "same_payflow_repeat",
+                "matched_payflow",
+                "candidate_exact_start",
+                "candidate_exact_start",
+                "ambiguous",
+                "ambiguous",
+                "ambiguous",
+                "unmatched",
+            ]
+        );
+        assert_eq!(
+            rows[0]
+                .get::<Option<String>, _>("paired_raw_price")
+                .as_deref(),
+            Some("198000")
+        );
+        assert_eq!(
+            rows[2]
+                .get::<Option<String>, _>("paired_raw_price")
+                .as_deref(),
+            Some("138000")
+        );
+        assert_eq!(rows[5].get::<i64, _>("candidate_count"), 2);
+        assert_eq!(rows[5].get::<Option<i64>, _>("paired_event_id"), None);
     }
 
     #[test]

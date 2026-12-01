@@ -43,6 +43,17 @@ pub(crate) struct LiveRevenueEvent {
     pub gift_id: Option<i64>,
     pub guard_level: Option<i64>,
     pub accounted_cents: i64,
+    pub guard_details: Option<GuardRevenueDetails>,
+}
+
+pub(crate) struct GuardRevenueDetails {
+    pub start_time: Option<i64>,
+    pub timestamp: Option<i64>,
+    pub payflow_id: Option<String>,
+    pub source: Option<i64>,
+    pub op_type: Option<i64>,
+    pub unit: Option<String>,
+    pub counted: Option<bool>,
 }
 
 const SCHEMA: &str = r#"
@@ -709,6 +720,26 @@ impl SqliteStore {
             let columns = sqlx::query(&format!("PRAGMA table_info({table})")).fetch_all(&mut *tx).await?;
             if !columns.iter().any(|row| row.get::<String, _>("name") == column) {
                 sqlx::query(definition).execute(&mut *tx).await?;
+            }
+        }
+        let revenue_columns = sqlx::query("PRAGMA table_info(live_revenue_events)")
+            .fetch_all(&mut *tx)
+            .await?;
+        for (name, kind) in [
+            ("guard_start_time", "INTEGER"),
+            ("platform_timestamp", "INTEGER"),
+            ("payflow_id", "TEXT"),
+            ("guard_source", "INTEGER"),
+            ("guard_op_type", "INTEGER"),
+            ("guard_unit", "TEXT"),
+            ("guard_counted", "INTEGER"),
+        ] {
+            if !revenue_columns
+                .iter()
+                .any(|row| row.get::<String, _>("name") == name)
+            {
+                let sql = format!("ALTER TABLE live_revenue_events ADD COLUMN {name} {kind}");
+                sqlx::query(&sql).execute(&mut *tx).await?;
             }
         }
         // Intermediate beta builds could already have nullable platform columns.
@@ -4057,14 +4088,17 @@ impl SqliteStore {
         session_id: i64,
         events: &[LiveRevenueEvent],
     ) -> AppResult<()> {
-        // 64 rows keep the 12 bind parameters per row below SQLite's classic 999 limit.
-        for chunk in events.chunks(64) {
+        // 50 rows keep the 19 bind parameters per row below SQLite's classic 999 limit.
+        for chunk in events.chunks(50) {
             let mut query = QueryBuilder::<sqlx::Sqlite>::new(
                 "INSERT INTO live_revenue_events
                  (live_session_id, command, captured_at, name, uid, quantity, raw_price,
-                  raw_total_coin, coin_type, gift_id, guard_level, accounted_cents) ",
+                  raw_total_coin, coin_type, gift_id, guard_level, accounted_cents,
+                  guard_start_time, platform_timestamp, payflow_id, guard_source,
+                  guard_op_type, guard_unit, guard_counted) ",
             );
             query.push_values(chunk, |mut row, event| {
+                let guard = event.guard_details.as_ref();
                 row.push_bind(session_id)
                     .push_bind(event.command)
                     .push_bind(event.captured_at.to_rfc3339())
@@ -4076,7 +4110,14 @@ impl SqliteStore {
                     .push_bind(event.coin_type.as_deref())
                     .push_bind(event.gift_id)
                     .push_bind(event.guard_level)
-                    .push_bind(event.accounted_cents);
+                    .push_bind(event.accounted_cents)
+                    .push_bind(guard.and_then(|guard| guard.start_time))
+                    .push_bind(guard.and_then(|guard| guard.timestamp))
+                    .push_bind(guard.and_then(|guard| guard.payflow_id.as_deref()))
+                    .push_bind(guard.and_then(|guard| guard.source))
+                    .push_bind(guard.and_then(|guard| guard.op_type))
+                    .push_bind(guard.and_then(|guard| guard.unit.as_deref()))
+                    .push_bind(guard.and_then(|guard| guard.counted));
             });
             query.build().persistent(false).execute(&mut *conn).await?;
         }

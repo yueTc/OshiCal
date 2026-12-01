@@ -288,6 +288,29 @@ ORDER BY id;
 
 明细从采集端升级后开始积累。
 
+### 核对大航海金额
+
+采集端把 `GUARD_BUY`、`USER_TOAST_MSG` 和 `USER_TOAST_MSG_V2` 都写入明细表。`raw_price` 和 `quantity` 分别保存上报的价格和数量，`guard_unit` 保存数量单位。`guard_start_time`、`platform_timestamp`、`payflow_id`、`guard_source` 和 `guard_op_type` 记录消息提供的关联字段。Toast 的 `accounted_cents` 为 0。`GUARD_BUY` 沿用现有计价和去重口径，`guard_counted = 0` 表示该消息被现有规则去重，`NULL` 表示历史记录或不适用。价格原值用于比较直播间上报金额。核对实付或红包来源需要相应的订单或红包凭据。
+
+在项目根目录用 SQLite 命令行运行以下只读查询，把数据库路径和场次 ID 换成实际值。
+
+```sh
+sqlite3 -readonly /opt/oshical/data/oshical.db ".headers on" ".mode column" ".parameter set ?1 186" ".read docs/guard-reconciliation.sql"
+```
+
+查询按场次读取已落盘的消息，每条消息占一行，配对与接收顺序和保存批次无关。`paired_event_id` 指向另一条消息，`paired_raw_price` 便于对照原价。
+
+| `match_status` | 含义 |
+| --- | --- |
+| `matched_payflow` | 两侧各有一个优先候选，支付流水号相同。 |
+| `candidate_exact_start` | 至少一侧缺支付流水号，UID、等级和开始时间完全相同，两侧各有一个优先候选。 |
+| `same_payflow_repeat` | 同命令、同支付流水号的重复记录，已保存的相关字段完全相同。 |
+| `payflow_conflict` | 两侧各有一个优先候选，支付流水号相同，双方提供的 UID 或等级有冲突。 |
+| `ambiguous` | 存在候选，但两侧未能唯一对应。同流水号收到不同金额或不同 Toast 版本时，也可能出现该状态。 |
+| `unmatched` | 缺少可关联的另一条消息。 |
+
+升级后的消息才有新增字段，历史场次保留原有明细。
+
 ## 5. 回滚
 
 1. 停止容器或服务端进程。
