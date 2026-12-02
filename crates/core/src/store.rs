@@ -3880,6 +3880,7 @@ impl SqliteStore {
         limit: i64,
     ) -> AppResult<Vec<LiveSession>> {
         let limit = limit.clamp(1, 200);
+        let mut tx = self.pool.begin().await?;
         let rows = if let Some(streamer_id) = streamer_id {
             sqlx::query_as::<_, LiveSessionRow>(
                 "SELECT id, schedule_id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
@@ -3893,7 +3894,7 @@ impl SqliteStore {
             )
             .bind(streamer_id)
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?
         } else {
             sqlx::query_as::<_, LiveSessionRow>(
@@ -3906,16 +3907,23 @@ impl SqliteStore {
                  FROM live_sessions ORDER BY started_at DESC LIMIT ?",
             )
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?
         };
-        rows.into_iter().map(map_live_session).collect()
+        let mut sessions = rows
+            .into_iter()
+            .map(map_live_session)
+            .collect::<AppResult<Vec<_>>>()?;
+        Self::apply_guard_reconciliation(&mut tx, &mut sessions).await?;
+        tx.commit().await?;
+        Ok(sessions)
     }
 
     pub async fn find_live_session_for_schedule(
         &self,
         schedule_id: i64,
     ) -> AppResult<Option<LiveSession>> {
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query_as::<_, LiveSessionRow>(
             "SELECT ls.id, ls.schedule_id, ls.streamer_id, ls.streamer_name, ls.room_id, ls.title, ls.cover_url,
                     ls.started_at, ls.ended_at, ls.duration_seconds, ls.peak_online, ls.peak_high_energy, ls.avg_online,
@@ -3939,9 +3947,57 @@ impl SqliteStore {
              LIMIT 1",
         )
         .bind(schedule_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        row.map(map_live_session).transpose()
+        let mut session = row.map(map_live_session).transpose()?;
+        Self::apply_guard_reconciliation(&mut tx, session.as_mut_slice()).await?;
+        tx.commit().await?;
+        Ok(session)
+    }
+
+    async fn apply_guard_reconciliation(
+        connection: &mut SqliteConnection,
+        sessions: &mut [LiveSession],
+    ) -> AppResult<()> {
+        let ids: Vec<_> = sessions
+            .iter()
+            .filter(|session| session.guard_revenue_cents > 0)
+            .map(|session| session.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        // Read within the session query's snapshot so the stored totals and
+        // their receipts always reflect the same collector flush.
+        const ADJUSTMENTS: &str = concat!(
+            "SELECT live_session_id, adjustment_cents FROM (",
+            include_str!("store/guard-reconciliation.sql"),
+            ") WHERE adjustment_cents <> 0"
+        );
+        let rows = sqlx::query_as::<_, (i64, i64)>(ADJUSTMENTS)
+            .bind(json!(ids).to_string())
+            .fetch_all(connection)
+            .await?;
+        let mut differences = std::collections::HashMap::<i64, i128>::new();
+        for (id, cents) in rows {
+            *differences.entry(id).or_default() += i128::from(cents);
+        }
+        for session in sessions {
+            let Some(difference) = differences.get(&session.id).copied() else {
+                continue;
+            };
+            let guard = i64::try_from(i128::from(session.guard_revenue_cents) + difference);
+            let total = i64::try_from(i128::from(session.revenue_cents) + difference);
+            let (Ok(guard), Ok(total)) = (guard, total) else {
+                continue;
+            };
+            if guard >= 0 && total >= guard {
+                session.guard_revenue_cents = guard;
+                session.revenue_cents = total;
+            }
+        }
+        Ok(())
     }
 
     pub async fn update_live_session_stats(
@@ -6140,6 +6196,120 @@ mod tests {
         assert_eq!(found.revenue_cents, 353_350);
         assert_eq!(found.danmaku_count, 25_000);
         assert_eq!(found.data_quality, "complete");
+    }
+
+    #[tokio::test]
+    async fn reconciles_duplicate_toast_versions_in_session_list_and_schedule() {
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_subscription(&add_input("200", "乃琳"))
+            .await
+            .unwrap();
+        let start = Utc::now() - Duration::hours(2);
+        let (schedule, _) = store
+            .upsert_schedule(&new_schedule(streamer.id, start))
+            .await
+            .unwrap();
+        let session = store
+            .ensure_live_session(
+                streamer.id,
+                "12345",
+                &streamer.name,
+                "直播",
+                None,
+                start,
+                start,
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        for order in 1..=9 {
+            for command in ["GUARD_BUY", "USER_TOAST_MSG", "USER_TOAST_MSG_V2"] {
+                let counted = command == "GUARD_BUY";
+                let price = if counted {
+                    198_000
+                } else if order == 9 {
+                    138_000
+                } else {
+                    168_000
+                };
+                events.push(LiveRevenueEvent {
+                    command,
+                    captured_at: start,
+                    name: "舰长".to_owned(),
+                    uid: Some(order.to_string()),
+                    quantity: Some(1),
+                    raw_price: Some(price.to_string()),
+                    raw_total_coin: None,
+                    coin_type: None,
+                    gift_id: None,
+                    guard_level: Some(3),
+                    accounted_cents: if counted { 19_800 } else { 0 },
+                    guard_details: Some(GuardRevenueDetails {
+                        start_time: Some(start.timestamp() + i64::from(order)),
+                        timestamp: None,
+                        payflow_id: (!counted).then(|| format!("flow-{order}")),
+                        source: None,
+                        op_type: None,
+                        unit: None,
+                        counted: counted.then_some(true),
+                    }),
+                });
+            }
+        }
+        let stats = LiveSessionStats {
+            guard_count: 9,
+            guard_revenue_cents: 178_200,
+            gift_revenue_cents: 114_210,
+            super_chat_revenue_cents: 200_200,
+            revenue_cents: 492_610,
+            ..Default::default()
+        };
+        store
+            .update_live_session_stats_with_revenue(session.id, &stats, &events)
+            .await
+            .unwrap();
+        let legacy = store
+            .ensure_live_session(
+                streamer.id,
+                "12345",
+                &streamer.name,
+                "历史直播",
+                None,
+                start - Duration::days(1),
+                start - Duration::days(1),
+            )
+            .await
+            .unwrap();
+        store
+            .update_live_session_stats(legacy.id, &stats)
+            .await
+            .unwrap();
+
+        let by_schedule = store
+            .find_live_session_for_schedule(schedule.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let by_list = store
+            .list_live_sessions(Some(streamer.id), 10)
+            .await
+            .unwrap();
+        for row in [&by_schedule, &by_list[0]] {
+            assert_eq!(row.id, session.id);
+            assert_eq!(row.guard_revenue_cents, 148_200);
+            assert_eq!(row.revenue_cents, 462_610);
+            assert_eq!(row.guard_count, 9);
+            assert_eq!(row.gift_revenue_cents, 114_210);
+            assert_eq!(row.super_chat_revenue_cents, 200_200);
+        }
+        for row in [
+            &by_list[1],
+            &store.get_live_session(session.id).await.unwrap(),
+        ] {
+            assert_eq!(row.guard_revenue_cents, 178_200);
+            assert_eq!(row.revenue_cents, 492_610);
+        }
     }
 
     #[tokio::test]

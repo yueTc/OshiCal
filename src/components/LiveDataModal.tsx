@@ -273,7 +273,9 @@ export function LiveDataModal({
             <div className="live-revenue-breakdown">
               <span>礼物 {liveEventsUnavailable ? "—" : formatMoney(session.giftRevenueCents)}</span>
               <span>SC {liveEventsUnavailable ? "—" : formatMoney(session.superChatRevenueCents)}</span>
-              <span>舰长 {liveEventsUnavailable ? "—" : formatMoney(session.guardRevenueCents)}</span>
+              <span title="按平台通知逐笔对账，遇到缺失或冲突时沿用原金额">
+                舰长 {liveEventsUnavailable ? "—" : formatMoney(session.guardRevenueCents)}
+              </span>
             </div>
           )}
           {isYoutube && youtubeStatsUnavailable ? (

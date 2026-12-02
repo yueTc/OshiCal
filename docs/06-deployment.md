@@ -295,18 +295,19 @@ ORDER BY id;
 在项目根目录用 SQLite 命令行运行以下只读查询，把数据库路径和场次 ID 换成实际值。
 
 ```sh
-sqlite3 -readonly /opt/oshical/data/oshical.db ".headers on" ".mode column" ".parameter set ?1 186" ".read docs/guard-reconciliation.sql"
+sqlite3 -readonly /opt/oshical/data/oshical.db ".headers on" ".mode column" ".parameter set ?1 186" ".read crates/core/src/store/guard-reconciliation.sql"
 ```
 
-查询按场次读取已落盘的消息，每条消息占一行，配对与接收顺序和保存批次无关。`paired_event_id` 指向另一条消息，`paired_raw_price` 便于对照原价。
+查询按场次读取已落盘的消息，每条消息占一行，配对与接收顺序和保存批次无关。`paired_event_id` 指向另一条消息，`paired_raw_price` 便于对照原价。`adjustment_cents` 是展示时应用的金额差额，舰长金额和总营收均加上该场差额。缺少可靠配对或有效价格时沿用原金额。
 
 | `match_status` | 含义 |
 | --- | --- |
 | `matched_payflow` | 两侧各有一个优先候选，支付流水号相同。 |
-| `candidate_exact_start` | 至少一侧缺支付流水号，UID、等级和开始时间完全相同，两侧各有一个优先候选。 |
-| `same_payflow_repeat` | 同命令、同支付流水号的重复记录，已保存的相关字段完全相同。 |
-| `payflow_conflict` | 两侧各有一个优先候选，支付流水号相同，双方提供的 UID 或等级有冲突。 |
-| `ambiguous` | 存在候选，但两侧未能唯一对应。同流水号收到不同金额或不同 Toast 版本时，也可能出现该状态。 |
+| `matched_exact_start` | 至少一侧缺支付流水号，UID、等级和开始时间完全相同，两侧各有一个优先候选。 |
+| `same_payflow_repeat` | 同一支付流水号下，UID、等级、开始时间、价格、数量均相同的重复记录。包括两种 Toast 上报。 |
+| `payflow_conflict` | 两侧各有一个优先候选，支付流水号相同，双方提供的 UID、等级或开始时间有冲突。 |
+| `quantity_conflict` | 双方上报的数量不一致。 |
+| `ambiguous` | 存在候选，但两侧未能唯一对应。同一流水号有金额或其他对账字段冲突时也会出现该状态。 |
 | `unmatched` | 缺少可关联的另一条消息。 |
 
 升级后的消息才有新增字段，历史场次保留原有明细。

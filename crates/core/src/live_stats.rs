@@ -2447,7 +2447,7 @@ mod tests {
         let toast = serde_json::json!({
             "cmd": "USER_TOAST_MSG_V2",
             "data": {
-                "sender_uinfo": {"uid": 42}, "guard_info": {"guard_level": 3, "start_time": 1},
+                "sender_uinfo": {"uid": 42}, "guard_info": {"guard_level": 3, "start_time": 2},
                 "pay_info": {"num": 1, "price": 138000, "payflow_id": "flow-a"}
             }
         });
@@ -2497,7 +2497,7 @@ mod tests {
             39_790
         );
 
-        let rows = sqlx::query(include_str!("../../../docs/guard-reconciliation.sql"))
+        let rows = sqlx::query(include_str!("store/guard-reconciliation.sql"))
             .bind(session.id)
             .fetch_all(store.pool())
             .await
@@ -2509,8 +2509,8 @@ mod tests {
                 "matched_payflow",
                 "same_payflow_repeat",
                 "matched_payflow",
-                "candidate_exact_start",
-                "candidate_exact_start",
+                "matched_exact_start",
+                "matched_exact_start",
                 "ambiguous",
                 "ambiguous",
                 "ambiguous",
@@ -2531,6 +2531,12 @@ mod tests {
         );
         assert_eq!(rows[5].get::<i64, _>("candidate_count"), 2);
         assert_eq!(rows[5].get::<Option<i64>, _>("paired_event_id"), None);
+        let sessions = store
+            .list_live_sessions(Some(streamer.id), 10)
+            .await
+            .unwrap();
+        assert_eq!(sessions[0].guard_revenue_cents, 33_790);
+        assert_eq!(sessions[0].revenue_cents, 33_790);
     }
 
     #[test]
