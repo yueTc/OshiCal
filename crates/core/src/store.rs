@@ -6659,9 +6659,9 @@ mod tests {
         let revenue_from = start - Duration::days(2);
         let summaries = store
             .list_live_revenue_summaries(
-                revenue_from.clone(),
-                revenue_from.clone(),
-                revenue_from.clone(),
+                revenue_from,
+                revenue_from,
+                revenue_from,
                 revenue_from,
                 Some(streamer.id),
             )
