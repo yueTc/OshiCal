@@ -25,7 +25,8 @@ use crate::models::{
     AddSubscription, ClientSyncState, DynamicPost, FanSnapshot, HealthState, LinkedAccount,
     LiveRevenueSummary, LiveSession, LiveSessionStats, LiveSnapshot, LiveStatus, NewSchedule,
     NewWeeklyScheduleRule, Platform, RevenueWindow, RevenueWindows, Schedule, SourceSuppression,
-    SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
+    Streamer, SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule,
+    WeeklyScheduleRule,
 };
 use crate::settings::SETTING_KEYS;
 
