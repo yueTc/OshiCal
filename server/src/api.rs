@@ -35,8 +35,8 @@ use futures_util::SinkExt;
 use oshical_core::settings::ReasoningEffort;
 use oshical_core::{
     load_settings, AppError, AppService, AppSettings, LlmConfig, LlmDiscoveryConfig, NewSchedule,
-    NewWeeklyScheduleRule, ProxyTestInput, RuntimeSecrets, SqliteStore, SyncMutation,
-    UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule,
+    NewWeeklyScheduleRule, ProxyTestInput, RevenueWindow, RevenueWindows, RuntimeSecrets,
+    SqliteStore, SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1193,9 +1193,13 @@ async fn list_live_sessions(
 #[serde(rename_all = "camelCase")]
 struct LiveRevenueSummaryQuery {
     day_from: String,
+    day_to: Option<String>,
     week_from: String,
+    week_to: Option<String>,
     month_from: String,
+    month_to: Option<String>,
     year_from: String,
+    year_to: Option<String>,
     streamer_id: Option<i64>,
 }
 
@@ -1203,15 +1207,52 @@ async fn list_live_revenue_summaries(
     State(state): State<AppState>,
     Query(query): Query<LiveRevenueSummaryQuery>,
 ) -> ApiResult {
+    let now = Utc::now();
+    let day_to = query
+        .day_to
+        .as_deref()
+        .map(parse_datetime)
+        .transpose()?
+        .unwrap_or(now);
+    let week_to = query
+        .week_to
+        .as_deref()
+        .map(parse_datetime)
+        .transpose()?
+        .unwrap_or(now);
+    let month_to = query
+        .month_to
+        .as_deref()
+        .map(parse_datetime)
+        .transpose()?
+        .unwrap_or(now);
+    let year_to = query
+        .year_to
+        .as_deref()
+        .map(parse_datetime)
+        .transpose()?
+        .unwrap_or(now);
+    let windows = RevenueWindows {
+        day: RevenueWindow {
+            from: parse_datetime(&query.day_from)?,
+            to: day_to,
+        },
+        week: RevenueWindow {
+            from: parse_datetime(&query.week_from)?,
+            to: week_to,
+        },
+        month: RevenueWindow {
+            from: parse_datetime(&query.month_from)?,
+            to: month_to,
+        },
+        year: RevenueWindow {
+            from: parse_datetime(&query.year_from)?,
+            to: year_to,
+        },
+    };
     ok(state
         .service
-        .list_live_revenue_summaries(
-            parse_datetime(&query.day_from)?,
-            parse_datetime(&query.week_from)?,
-            parse_datetime(&query.month_from)?,
-            parse_datetime(&query.year_from)?,
-            query.streamer_id,
-        )
+        .list_live_revenue_summaries(windows, query.streamer_id)
         .await?)
 }
 

@@ -273,11 +273,28 @@ export interface LiveSession {
 
 export type RevenuePeriod = "day" | "week" | "month" | "year";
 
+export type RevenueWeekMode = "calendar" | "recent7";
+
+export type RevenueMonthMode = "calendar" | "recent31";
+
+/** 用户选择的收入统计日期；年收入固定统计当前自然年。 */
+export interface RevenueRangeSelection {
+  dayDate: string;
+  weekMode: RevenueWeekMode;
+  weekDate: string;
+  monthMode: RevenueMonthMode;
+  month: string;
+}
+
 export interface RevenueWindows {
   dayFrom: string;
+  dayTo: string;
   weekFrom: string;
+  weekTo: string;
   monthFrom: string;
+  monthTo: string;
   yearFrom: string;
+  yearTo: string;
 }
 
 export interface LiveRevenueSummary {

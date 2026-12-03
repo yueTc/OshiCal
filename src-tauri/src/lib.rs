@@ -19,9 +19,9 @@ use oshical_core::{
     load_settings, save_settings as save_settings_to_store, AccountSearchResult, AppError,
     AppService, AppSettings, DataMode, FanHistory, FertilitySnapshot, LinkedAccount, LlmConfig,
     LlmDiscoveryConfig, LlmTestReport, NewSchedule, NewWeeklyScheduleRule, Platform,
-    ProxyTestInput, ProxyTestReport, RuntimeSecrets, Schedule, Streamer, SyncMutation,
-    UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
-    FAN_POLL_INTERVAL_SECONDS, FERTILITY_POLL_INTERVAL_SECONDS,
+    ProxyTestInput, ProxyTestReport, RevenueWindow, RevenueWindows, RuntimeSecrets, Schedule,
+    Streamer, SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule,
+    WeeklyScheduleRule, FAN_POLL_INTERVAL_SECONDS, FERTILITY_POLL_INTERVAL_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1847,26 +1847,53 @@ async fn list_live_sessions(
 async fn list_live_revenue_summaries(
     state: State<'_, DesktopState>,
     day_from: String,
+    day_to: Option<String>,
     week_from: String,
+    week_to: Option<String>,
     month_from: String,
+    month_to: Option<String>,
     year_from: String,
+    year_to: Option<String>,
     streamer_id: Option<i64>,
 ) -> Result<Vec<oshical_core::LiveRevenueSummary>, String> {
-    let day_from = DateTime::parse_from_rfc3339(&day_from)
-        .map_err(|error| format!("日期格式错误: {error}"))?
-        .with_timezone(&Utc);
-    let week_from = DateTime::parse_from_rfc3339(&week_from)
-        .map_err(|error| format!("日期格式错误: {error}"))?
-        .with_timezone(&Utc);
-    let month_from = DateTime::parse_from_rfc3339(&month_from)
-        .map_err(|error| format!("日期格式错误: {error}"))?
-        .with_timezone(&Utc);
-    let year_from = DateTime::parse_from_rfc3339(&year_from)
-        .map_err(|error| format!("日期格式错误: {error}"))?
-        .with_timezone(&Utc);
+    let now = Utc::now();
+    let windows = RevenueWindows {
+        day: RevenueWindow {
+            from: parse_datetime(&day_from)?,
+            to: day_to
+                .as_deref()
+                .map(parse_datetime)
+                .transpose()?
+                .unwrap_or(now),
+        },
+        week: RevenueWindow {
+            from: parse_datetime(&week_from)?,
+            to: week_to
+                .as_deref()
+                .map(parse_datetime)
+                .transpose()?
+                .unwrap_or(now),
+        },
+        month: RevenueWindow {
+            from: parse_datetime(&month_from)?,
+            to: month_to
+                .as_deref()
+                .map(parse_datetime)
+                .transpose()?
+                .unwrap_or(now),
+        },
+        year: RevenueWindow {
+            from: parse_datetime(&year_from)?,
+            to: year_to
+                .as_deref()
+                .map(parse_datetime)
+                .transpose()?
+                .unwrap_or(now),
+        },
+    };
     state
         .service
-        .list_live_revenue_summaries(day_from, week_from, month_from, year_from, streamer_id)
+        .list_live_revenue_summaries(windows, streamer_id)
         .await
         .map_err(map_error)
 }

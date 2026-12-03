@@ -24,8 +24,8 @@ use crate::llm::{
 use crate::models::{
     AddSubscription, DynamicPost, FanHistory, FanRefreshReport, FertilitySnapshot, FertilityStatus,
     LiveRevenueSummary, LiveSnapshot, LiveStatus, NewSchedule, NewWeeklyScheduleRule, Platform,
-    RefreshProgress, RefreshReport, Schedule, Streamer, UpdateSchedule, UpdateSubscription,
-    UpdateWeeklyScheduleRule, WeeklyScheduleRule,
+    RefreshProgress, RefreshReport, RevenueWindows, Schedule, Streamer, UpdateSchedule,
+    UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
 };
 use crate::network::{test_google, ProxyTestReport};
 use crate::refresh_coordinator::{ProgressSink, RefreshCoordinator, RefreshScope};
@@ -874,19 +874,14 @@ impl AppService {
 
     pub async fn list_live_revenue_summaries(
         &self,
-        day_from: DateTime<Utc>,
-        week_from: DateTime<Utc>,
-        month_from: DateTime<Utc>,
-        year_from: DateTime<Utc>,
+        windows: RevenueWindows,
         streamer_id: Option<i64>,
     ) -> AppResult<Vec<LiveRevenueSummary>> {
-        if year_from > month_from || month_from > day_from || week_from > day_from {
-            return Err(AppError::validation(
-                "收入统计的年起点不得晚于月起点，月和周的起点不得晚于当日起点",
-            ));
+        if !windows.is_valid() {
+            return Err(AppError::validation("收入统计区间的起点必须早于终点"));
         }
         self.store
-            .list_live_revenue_summaries(day_from, week_from, month_from, year_from, streamer_id)
+            .list_live_revenue_summaries(windows, streamer_id)
             .await
     }
 

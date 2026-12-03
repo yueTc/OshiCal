@@ -573,6 +573,50 @@ pub struct LiveRevenueSummary {
     pub last_updated_at: Option<DateTime<Utc>>,
 }
 
+/// 单个收入周期的半开时间区间 [from, to)。
+#[derive(Debug, Clone, Copy)]
+pub struct RevenueWindow {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+}
+
+impl RevenueWindow {
+    pub fn contains(self, value: DateTime<Utc>) -> bool {
+        self.from <= value && value < self.to
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RevenueWindows {
+    pub day: RevenueWindow,
+    pub week: RevenueWindow,
+    pub month: RevenueWindow,
+    pub year: RevenueWindow,
+}
+
+impl RevenueWindows {
+    pub fn is_valid(self) -> bool {
+        [self.day, self.week, self.month, self.year]
+            .into_iter()
+            .all(|window| window.from < window.to)
+    }
+
+    pub fn join_bounds(self) -> (DateTime<Utc>, DateTime<Utc>) {
+        let windows = [self.day, self.week, self.month, self.year];
+        let from = windows
+            .iter()
+            .map(|window| window.from)
+            .min()
+            .expect("revenue windows are non-empty");
+        let to = windows
+            .iter()
+            .map(|window| window.to)
+            .max()
+            .expect("revenue windows are non-empty");
+        (from, to)
+    }
+}
+
 /// One checkpoint of a platform viewer metric: Bilibili public high-energy
 /// users or YouTube concurrent viewers. A missing observation is null, never a
 /// synthetic zero.
