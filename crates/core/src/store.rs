@@ -24,9 +24,8 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AddSubscription, ClientSyncState, DynamicPost, FanSnapshot, HealthState, LinkedAccount,
     LiveRevenueSummary, LiveSession, LiveSessionStats, LiveSnapshot, LiveStatus, NewSchedule,
-    NewWeeklyScheduleRule, Platform, RevenueWindow, RevenueWindows, Schedule, SourceSuppression,
-    Streamer, SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule,
-    WeeklyScheduleRule,
+    NewWeeklyScheduleRule, Platform, RevenueWindows, Schedule, SourceSuppression, Streamer,
+    SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
 };
 use crate::settings::SETTING_KEYS;
 
@@ -5292,6 +5291,7 @@ fn ensure_setting_key_allowed(key: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::RevenueWindow;
     use crate::settings::{load_settings, save_settings, AppSettings, DataMode, ReasoningEffort};
     use chrono::Duration;
 
