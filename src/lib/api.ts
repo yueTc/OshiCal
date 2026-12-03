@@ -16,6 +16,7 @@ import type {
   FertilitySnapshot,
   ImportPreview,
   ImportReport,
+  LiveRevenueSummary,
   LiveSession,
   LiveOnlineSamplesPage,
   LiveStatus,
@@ -31,6 +32,7 @@ import type {
   RefreshJob,
   RefreshJobAccepted,
   RefreshReport,
+  RevenueWindows,
   Schedule,
   SecretStatus,
   ServerSnapshot,
@@ -412,6 +414,22 @@ export class ServerApi {
       params.set("streamerId", String(streamerId));
     }
     return this.request(`/api/live-sessions?${params.toString()}`);
+  }
+
+  liveRevenueSummaries(
+    windows: RevenueWindows,
+    streamerId?: number,
+  ): Promise<LiveRevenueSummary[]> {
+    const params = new URLSearchParams({
+      dayFrom: windows.dayFrom,
+      weekFrom: windows.weekFrom,
+      monthFrom: windows.monthFrom,
+      yearFrom: windows.yearFrom,
+    });
+    if (streamerId !== undefined) {
+      params.set("streamerId", String(streamerId));
+    }
+    return this.request(`/api/live-revenue-summaries?${params.toString()}`);
   }
 
   liveOnlineSamples(sessionId: number, afterId = 0, limit = 500, signal?: AbortSignal): Promise<LiveOnlineSamplesPage> {
@@ -814,6 +832,19 @@ export class LocalApi {
 
   liveSessions(streamerId?: number, limit = 50): Promise<LiveSession[]> {
     return invoke("list_live_sessions", { streamerId, limit });
+  }
+
+  liveRevenueSummaries(
+    windows: RevenueWindows,
+    streamerId?: number,
+  ): Promise<LiveRevenueSummary[]> {
+    return invoke("list_live_revenue_summaries", {
+      dayFrom: windows.dayFrom,
+      weekFrom: windows.weekFrom,
+      monthFrom: windows.monthFrom,
+      yearFrom: windows.yearFrom,
+      streamerId,
+    });
   }
 
   liveOnlineSamples(sessionId: number, afterId = 0, limit = 500): Promise<LiveOnlineSamplesPage> {

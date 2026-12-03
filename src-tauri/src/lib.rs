@@ -391,6 +391,7 @@ pub fn run() {
             cancel_schedule,
             list_live_statuses,
             list_live_sessions,
+            list_live_revenue_summaries,
             list_live_online_samples,
             get_fan_history,
             refresh_streamer_fans,
@@ -1838,6 +1839,34 @@ async fn list_live_sessions(
     state
         .service
         .list_live_sessions(streamer_id, limit.unwrap_or(50))
+        .await
+        .map_err(map_error)
+}
+
+#[tauri::command]
+async fn list_live_revenue_summaries(
+    state: State<'_, DesktopState>,
+    day_from: String,
+    week_from: String,
+    month_from: String,
+    year_from: String,
+    streamer_id: Option<i64>,
+) -> Result<Vec<oshical_core::LiveRevenueSummary>, String> {
+    let day_from = DateTime::parse_from_rfc3339(&day_from)
+        .map_err(|error| format!("日期格式错误: {error}"))?
+        .with_timezone(&Utc);
+    let week_from = DateTime::parse_from_rfc3339(&week_from)
+        .map_err(|error| format!("日期格式错误: {error}"))?
+        .with_timezone(&Utc);
+    let month_from = DateTime::parse_from_rfc3339(&month_from)
+        .map_err(|error| format!("日期格式错误: {error}"))?
+        .with_timezone(&Utc);
+    let year_from = DateTime::parse_from_rfc3339(&year_from)
+        .map_err(|error| format!("日期格式错误: {error}"))?
+        .with_timezone(&Utc);
+    state
+        .service
+        .list_live_revenue_summaries(day_from, week_from, month_from, year_from, streamer_id)
         .await
         .map_err(map_error)
 }

@@ -4,10 +4,12 @@ import type {
   KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import {
+  ArrowLeft,
   BadgeCheck,
   CalendarClock,
   ChevronDown,
   ChevronUp,
+  CircleDollarSign,
   Clock3,
   ExternalLink,
   GripVertical,
@@ -20,6 +22,7 @@ import {
   Search,
   TrendingUp,
   Settings2,
+  Trophy,
   Trash2,
   UserPlus,
   UsersRound,
@@ -30,9 +33,12 @@ import type {
   FanHistory,
   FertilitySnapshot,
   LinkedAccount,
+  LiveRevenueSummary,
   Platform,
   RefreshProgress,
   RefreshReport,
+  RevenuePeriod,
+  RevenueWindows,
   Streamer,
   NewWeeklyScheduleRuleInput,
   UpdateWeeklyScheduleRuleInput,
@@ -53,6 +59,7 @@ import {
   formatNextPeriod,
 } from "../lib/fertility";
 import { localDateKey } from "../lib/dates";
+import { REVENUE_PERIODS, chinaRevenueWindows, formatRevenue, revenueAmount } from "../lib/revenue";
 import { Avatar, EmptyState, ErrorBanner, Modal, Toggle } from "./ui";
 import { CreatorRecentLives, type RecentLiveActions } from "./CreatorRecentLives";
 
@@ -130,6 +137,7 @@ interface CreatorActions extends RecentLiveActions {
   refresh: (id: number) => Promise<RefreshReport>;
   fanHistory: (streamerId: number, days?: number) => Promise<FanHistory>;
   refreshFans: (streamerId: number) => Promise<FanHistory>;
+  revenueSummaries: (windows: RevenueWindows, streamerId?: number) => Promise<LiveRevenueSummary[]>;
   fertility: (refresh: boolean) => Promise<FertilitySnapshot>;
   listWeeklyRules: (streamerId: number) => Promise<WeeklyScheduleRule[]>;
   createWeeklyRule: (input: NewWeeklyScheduleRuleInput) => Promise<WeeklyScheduleRule>;
@@ -154,6 +162,21 @@ const FAN_COMPACT_FORMATTER = new Intl.NumberFormat("zh-CN", {
   notation: "compact",
   maximumFractionDigits: 1,
 });
+const REVENUE_UPDATED_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+const REVENUE_PERIOD_HINTS: Record<RevenuePeriod, string> = {
+  day: "今日 00:00 起",
+  week: "本周一 00:00 起",
+  month: "本月 1 日 00:00 起",
+  year: "本年 1 月 1 日 00:00 起",
+};
 
 function formatFanCount(value: number | null | undefined): string {
   return value === null || value === undefined ? "--" : FAN_COMPACT_FORMATTER.format(value);
@@ -173,6 +196,17 @@ function formatFanChange(value: number | null): string {
     return "首次采集";
   }
   return `${value > 0 ? "+" : ""}${FAN_COUNT_FORMATTER.format(value)}`;
+}
+
+function formatRevenueUpdatedAt(value: string | null): string {
+  if (!value) {
+    return "暂无直播收入数据";
+  }
+  const updatedAt = new Date(value);
+  if (Number.isNaN(updatedAt.getTime())) {
+    return "最近更新时间未知";
+  }
+  return `最近数据更新于 ${REVENUE_UPDATED_FORMATTER.format(updatedAt)}（北京时间）`;
 }
 
 function FanTrendChart({ buckets }: { buckets: FanBucket[] }) {
@@ -409,6 +443,15 @@ export default function CreatorsView({
   const fanRefreshSeq = useRef(0);
   const fanTargetIdRef = useRef<number | null>(null);
   const fanRefreshingRef = useRef(false);
+  const [revenueTarget, setRevenueTarget] = useState<Streamer | null>(null);
+  const [revenueView, setRevenueView] = useState<"detail" | "ranking">("detail");
+  const [revenuePeriod, setRevenuePeriod] = useState<RevenuePeriod>("day");
+  const [revenueSummaries, setRevenueSummaries] = useState<LiveRevenueSummary[]>([]);
+  const [revenueLoading, setRevenueLoading] = useState(false);
+  const [revenueError, setRevenueError] = useState<string | null>(null);
+  const revenueRequestSeq = useRef(0);
+  const revenueLoadSeq = useRef(0);
+  const revenueTargetIdRef = useRef<number | null>(null);
   const [reorderBusy, setReorderBusy] = useState(false);
   const reorderBusyRef = useRef(false);
   const [draggingId, setDraggingId] = useState<number | null>(null);
@@ -612,6 +655,21 @@ export default function CreatorsView({
   const fanTargetLabel = fanTarget && streamerPlatform(fanTarget) === "youtube"
     ? "订阅者"
     : "粉丝";
+  const revenueTargetSummary = useMemo(
+    () => revenueTarget
+      ? revenueSummaries.find((summary) => summary.streamerId === revenueTarget.id) ?? null
+      : null,
+    [revenueSummaries, revenueTarget],
+  );
+  const revenueRanking = useMemo(
+    () => [...revenueSummaries].sort((left, right) => {
+      const delta = revenueAmount(right, revenuePeriod) - revenueAmount(left, revenuePeriod);
+      return delta !== 0
+        ? delta
+        : left.streamerName.localeCompare(right.streamerName, "zh-CN");
+    }),
+    [revenuePeriod, revenueSummaries],
+  );
 
   function cancelSearchTimer() {
     if (searchTimerRef.current) {
@@ -1464,6 +1522,68 @@ export default function CreatorsView({
     setFanRefreshing(false);
   }
 
+  async function loadRevenueSummaries(streamer: Streamer) {
+    const targetVersion = revenueRequestSeq.current;
+    const requestId = ++revenueLoadSeq.current;
+    setRevenueLoading(true);
+    setRevenueError(null);
+    try {
+      const summaries = await actions.revenueSummaries(chinaRevenueWindows());
+      const visibleIds = new Set(subscriptions.map((item) => item.id));
+      if (
+        revenueRequestSeq.current !== targetVersion
+        || revenueLoadSeq.current !== requestId
+        || revenueTargetIdRef.current !== streamer.id
+      ) {
+        return;
+      }
+      setRevenueSummaries(summaries.filter((summary) => visibleIds.has(summary.streamerId)));
+      setRevenueError(null);
+    } catch (error) {
+      if (
+        revenueRequestSeq.current === targetVersion
+        && revenueLoadSeq.current === requestId
+        && revenueTargetIdRef.current === streamer.id
+      ) {
+        const message = explainError(error);
+        setRevenueError(message);
+        onError(message);
+      }
+    } finally {
+      if (
+        revenueRequestSeq.current === targetVersion
+        && revenueLoadSeq.current === requestId
+        && revenueTargetIdRef.current === streamer.id
+      ) {
+        setRevenueLoading(false);
+      }
+    }
+  }
+
+  function openRevenueStats(streamer: Streamer) {
+    revenueRequestSeq.current += 1;
+    revenueTargetIdRef.current = streamer.id;
+    setRevenueTarget(streamer);
+    setRevenueView("detail");
+    setRevenuePeriod("day");
+    setRevenueSummaries([]);
+    setRevenueError(null);
+    setRevenueLoading(false);
+    void loadRevenueSummaries(streamer);
+  }
+
+  function closeRevenueStats() {
+    revenueRequestSeq.current += 1;
+    revenueLoadSeq.current += 1;
+    revenueTargetIdRef.current = null;
+    setRevenueTarget(null);
+    setRevenueView("detail");
+    setRevenuePeriod("day");
+    setRevenueSummaries([]);
+    setRevenueError(null);
+    setRevenueLoading(false);
+  }
+
   async function refreshFertility() {
     if (fertilityRefreshingRef.current) {
       return;
@@ -1893,6 +2013,16 @@ export default function CreatorsView({
                     <em>查看趋势</em>
                   </button>
                   <button
+                    type="button"
+                    className="creator-revenue-button"
+                    title={`查看 ${streamer.name} 的收入统计`}
+                    aria-label={`查看 ${streamer.name} 的收入统计`}
+                    onClick={() => openRevenueStats(streamer)}
+                  >
+                    <CircleDollarSign size={14} />
+                    <strong>收入</strong>
+                  </button>
+                  <button
                     className={`icon-button live-room ${streamer.isLive ? "is-live" : ""}`}
                     title={cardPlatform === "youtube"
                       ? streamer.isLive && youtubeLiveUrl
@@ -2020,6 +2150,164 @@ export default function CreatorsView({
           })}
         </div>
       )}
+
+      {revenueTarget ? (
+        <Modal
+          title={revenueView === "ranking" ? "主播收入排行榜" : `收入统计 · ${revenueTarget.name}`}
+          onClose={closeRevenueStats}
+          wide
+          footer={revenueView === "ranking" ? (
+            <>
+              <button className="button secondary" onClick={() => setRevenueView("detail")}>
+                <ArrowLeft size={15} />返回收入详情
+              </button>
+              <button className="button primary" onClick={closeRevenueStats}>关闭</button>
+            </>
+          ) : (
+            <>
+              <button className="button secondary" onClick={closeRevenueStats}>关闭</button>
+              <button
+                className="button primary"
+                onClick={() => setRevenueView("ranking")}
+                disabled={revenueLoading || revenueError !== null || revenueSummaries.length === 0}
+              >
+                <Trophy size={15} />查看排行榜
+              </button>
+            </>
+          )}
+        >
+          <div className="revenue-modal">
+            {revenueView === "detail" ? (
+              <>
+                <div className="revenue-detail-head">
+                  <Avatar url={revenueTarget.avatarUrl} name={revenueTarget.name} size="lg" />
+                  <div>
+                    <strong>{revenueTarget.name}</strong>
+                    <span>直播收入统计 · 固定按北京时间计算</span>
+                  </div>
+                </div>
+                <div className="revenue-basis-note">
+                  <CircleDollarSign size={15} />
+                  <span>每场直播收入按开播时间整笔归入对应周期，金额来自已采集的 B 站礼物流水估算。</span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="revenue-ranking-head">
+                  <div>
+                    <strong>全部主播收入对比</strong>
+                    <span>共 {revenueSummaries.length} 位主播，按当前周期从高到低排列。</span>
+                  </div>
+                  <div className="fan-segmented revenue-period-switch" role="group" aria-label="排行榜收入周期">
+                    {REVENUE_PERIODS.map((period) => (
+                      <button
+                        type="button"
+                        key={period.key}
+                        className={revenuePeriod === period.key ? "active" : ""}
+                        aria-pressed={revenuePeriod === period.key}
+                        onClick={() => setRevenuePeriod(period.key)}
+                      >
+                        {period.tableLabel}榜
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="revenue-basis-note">
+                  <Trophy size={15} />
+                  <span>当前按{REVENUE_PERIODS.find((period) => period.key === revenuePeriod)?.label ?? "今日收入"}排序，表格同时保留四个周期，便于横向对比。</span>
+                </div>
+              </>
+            )}
+
+            {revenueError ? (
+              <ErrorBanner
+                message={revenueError}
+                onRetry={() => void loadRevenueSummaries(revenueTarget)}
+              />
+            ) : revenueLoading ? (
+              <div className="revenue-loading" role="status">
+                <LoaderCircle className="spin" size={20} />
+                正在汇总主播收入…
+              </div>
+            ) : revenueView === "detail" ? (
+              <>
+                <div className="revenue-stat-grid">
+                  {REVENUE_PERIODS.map((period) => {
+                    const cents = revenueTargetSummary
+                      ? revenueAmount(revenueTargetSummary, period.key)
+                      : 0;
+                    return (
+                      <article className="revenue-stat-card" key={period.key}>
+                        <span>{period.label}</span>
+                        <strong>{formatRevenue(cents)}</strong>
+                        <em>{REVENUE_PERIOD_HINTS[period.key]}</em>
+                      </article>
+                    );
+                  })}
+                </div>
+                <p className="revenue-updated">
+                  {formatRevenueUpdatedAt(revenueTargetSummary?.lastUpdatedAt ?? null)}
+                </p>
+              </>
+            ) : revenueRanking.length === 0 ? (
+              <div className="revenue-empty">
+                <Trophy size={22} />
+                <strong>还没有可对比的主播</strong>
+                <span>请先将主播加入主播库，再打开收入排行榜。</span>
+              </div>
+            ) : (
+              <div className="revenue-ranking-scroll">
+                <table className="revenue-ranking-table" aria-label="主播收入排行榜">
+                  <thead>
+                    <tr>
+                      <th scope="col">排名</th>
+                      <th scope="col">主播</th>
+                      {REVENUE_PERIODS.map((period) => (
+                        <th
+                          scope="col"
+                          key={period.key}
+                          className={revenuePeriod === period.key ? "is-active" : ""}
+                        >
+                          {period.tableLabel}收入
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {revenueRanking.map((summary, index) => {
+                      const current = summary.streamerId === revenueTarget.id;
+                      return (
+                        <tr key={summary.streamerId} className={current ? "is-current" : ""}>
+                          <td>
+                            <span className={`revenue-rank ${index < 3 ? "is-top" : ""}`}>
+                              {index + 1}
+                            </span>
+                          </td>
+                          <td>
+                            <div className="revenue-ranking-streamer">
+                              <Avatar url={summary.avatarUrl} name={summary.streamerName} size="sm" />
+                              <strong>{summary.streamerName}</strong>
+                              {current ? <em>当前</em> : null}
+                            </div>
+                          </td>
+                          {REVENUE_PERIODS.map((period) => (
+                            <td
+                              key={period.key}
+                              className={revenuePeriod === period.key ? "is-active" : ""}
+                            >
+                              {formatRevenue(revenueAmount(summary, period.key))}
+                            </td>
+                          ))}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </Modal>
+      ) : null}
 
       {fanTarget && (youtubeEnabled || streamerPlatform(fanTarget) === "bilibili") ? (
         <Modal title={`${fanTargetLabel}变化 · ${fanTarget.name}`} onClose={closeFanHistory} wide className="fan-history-modal">

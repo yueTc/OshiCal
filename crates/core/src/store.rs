@@ -11,6 +11,7 @@ mod sync_feed;
 use sync_feed::SyncActor;
 pub use sync_feed::{SyncPrunePolicy, SYNC_SCHEMA_VERSION};
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -22,9 +23,9 @@ use sqlx::{QueryBuilder, Row, SqliteConnection, SqlitePool};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AddSubscription, ClientSyncState, DynamicPost, FanSnapshot, HealthState, LinkedAccount,
-    LiveSession, LiveSessionStats, LiveSnapshot, LiveStatus, NewSchedule, NewWeeklyScheduleRule,
-    Platform, Schedule, SourceSuppression, Streamer, SyncMutation, UpdateSchedule,
-    UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
+    LiveRevenueSummary, LiveSession, LiveSessionStats, LiveSnapshot, LiveStatus, NewSchedule,
+    NewWeeklyScheduleRule, Platform, Schedule, SourceSuppression, Streamer, SyncMutation,
+    UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
 };
 use crate::settings::SETTING_KEYS;
 
@@ -599,6 +600,23 @@ struct LiveSessionRow {
     created_at: String,
     updated_at: String,
     revision: i64,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct LiveRevenueStreamerRow {
+    id: i64,
+    name: String,
+    avatar_url: String,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct LiveRevenueSessionRow {
+    id: i64,
+    streamer_id: i64,
+    started_at: String,
+    updated_at: String,
+    revenue_cents: i64,
+    guard_revenue_cents: i64,
 }
 #[derive(Debug, sqlx::FromRow)]
 struct SyncMutationRow {
@@ -3919,6 +3937,121 @@ impl SqliteStore {
         Ok(sessions)
     }
 
+    pub async fn list_live_revenue_summaries(
+        &self,
+        day_from: DateTime<Utc>,
+        week_from: DateTime<Utc>,
+        month_from: DateTime<Utc>,
+        year_from: DateTime<Utc>,
+        streamer_id: Option<i64>,
+    ) -> AppResult<Vec<LiveRevenueSummary>> {
+        // 周起点可能跨月甚至跨年；场次先按四个周期中最早的起点读取，
+        // 再分别归入各周期，避免年初漏算上一自然周。
+        let join_from = [&day_from, &week_from, &month_from, &year_from]
+            .into_iter()
+            .min()
+            .expect("revenue windows are non-empty");
+        let mut tx = self.pool.begin().await?;
+        let streamers = sqlx::query_as::<_, LiveRevenueStreamerRow>(
+            "SELECT id, name, avatar_url
+             FROM streamers
+             WHERE (? IS NULL OR id = ?)
+             ORDER BY sort_order, name COLLATE NOCASE, id",
+        )
+        .bind(streamer_id)
+        .bind(streamer_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let session_rows = sqlx::query_as::<_, LiveRevenueSessionRow>(
+            "SELECT id, streamer_id, started_at, updated_at, revenue_cents, guard_revenue_cents
+             FROM live_sessions
+             WHERE julianday(started_at) >= julianday(?)
+               AND (? IS NULL OR streamer_id = ?)",
+        )
+        .bind(join_from.to_rfc3339())
+        .bind(streamer_id)
+        .bind(streamer_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let reconciliation_ids: Vec<_> = session_rows
+            .iter()
+            .filter(|row| row.guard_revenue_cents > 0)
+            .map(|row| row.id)
+            .collect();
+        let differences =
+            Self::guard_reconciliation_adjustments(&mut tx, &reconciliation_ids).await?;
+        let mut summaries: Vec<_> = streamers
+            .into_iter()
+            .map(|streamer| LiveRevenueSummary {
+                streamer_id: streamer.id,
+                streamer_name: streamer.name,
+                avatar_url: streamer.avatar_url,
+                day_cents: 0,
+                week_cents: 0,
+                month_cents: 0,
+                year_cents: 0,
+                last_updated_at: None,
+            })
+            .collect();
+        let indexes: HashMap<_, _> = summaries
+            .iter()
+            .enumerate()
+            .map(|(index, summary)| (summary.streamer_id, index))
+            .collect();
+        for row in session_rows {
+            let Some(index) = indexes.get(&row.streamer_id).copied() else {
+                continue;
+            };
+            let started_at = parse_ts(&row.started_at)?;
+            let updated_at = parse_ts(&row.updated_at)?;
+            let revenue_cents = Self::reconciled_revenue_cents(
+                row.revenue_cents,
+                row.guard_revenue_cents,
+                differences.get(&row.id).copied(),
+            );
+            let summary = &mut summaries[index];
+            if started_at >= day_from {
+                summary.day_cents = summary
+                    .day_cents
+                    .checked_add(revenue_cents)
+                    .ok_or_else(|| AppError::validation("当日收入汇总金额溢出"))?;
+            }
+            if started_at >= week_from {
+                summary.week_cents = summary
+                    .week_cents
+                    .checked_add(revenue_cents)
+                    .ok_or_else(|| AppError::validation("本周收入汇总金额溢出"))?;
+            }
+            if started_at >= month_from {
+                summary.month_cents = summary
+                    .month_cents
+                    .checked_add(revenue_cents)
+                    .ok_or_else(|| AppError::validation("本月收入汇总金额溢出"))?;
+            }
+            if started_at >= year_from {
+                summary.year_cents = summary
+                    .year_cents
+                    .checked_add(revenue_cents)
+                    .ok_or_else(|| AppError::validation("今年收入汇总金额溢出"))?;
+            }
+            if summary
+                .last_updated_at
+                .as_ref()
+                .is_none_or(|current| &updated_at > current)
+            {
+                summary.last_updated_at = Some(updated_at);
+            }
+        }
+        tx.commit().await?;
+        for summary in &mut summaries {
+            summary.day_cents = summary.day_cents.max(0);
+            summary.week_cents = summary.week_cents.max(0);
+            summary.month_cents = summary.month_cents.max(0);
+            summary.year_cents = summary.year_cents.max(0);
+        }
+        Ok(summaries)
+    }
+
     pub async fn find_live_session_for_schedule(
         &self,
         schedule_id: i64,
@@ -3968,21 +4101,7 @@ impl SqliteStore {
             return Ok(());
         }
 
-        // Read within the session query's snapshot so the stored totals and
-        // their receipts always reflect the same collector flush.
-        const ADJUSTMENTS: &str = concat!(
-            "SELECT live_session_id, adjustment_cents FROM (",
-            include_str!("store/guard-reconciliation.sql"),
-            ") WHERE adjustment_cents <> 0"
-        );
-        let rows = sqlx::query_as::<_, (i64, i64)>(ADJUSTMENTS)
-            .bind(json!(ids).to_string())
-            .fetch_all(connection)
-            .await?;
-        let mut differences = std::collections::HashMap::<i64, i128>::new();
-        for (id, cents) in rows {
-            *differences.entry(id).or_default() += i128::from(cents);
-        }
+        let differences = Self::guard_reconciliation_adjustments(connection, &ids).await?;
         for session in sessions {
             let Some(difference) = differences.get(&session.id).copied() else {
                 continue;
@@ -3998,6 +4117,48 @@ impl SqliteStore {
             }
         }
         Ok(())
+    }
+
+    async fn guard_reconciliation_adjustments(
+        connection: &mut SqliteConnection,
+        ids: &[i64],
+    ) -> AppResult<HashMap<i64, i128>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        // Read within the session query's snapshot so the stored totals and
+        // their receipts always reflect the same collector flush.
+        const ADJUSTMENTS: &str = concat!(
+            "SELECT live_session_id, adjustment_cents FROM (",
+            include_str!("store/guard-reconciliation.sql"),
+            ") WHERE adjustment_cents <> 0"
+        );
+        let rows = sqlx::query_as::<_, (i64, i64)>(ADJUSTMENTS)
+            .bind(json!(ids).to_string())
+            .fetch_all(connection)
+            .await?;
+        let mut differences = std::collections::HashMap::<i64, i128>::new();
+        for (id, cents) in rows {
+            *differences.entry(id).or_default() += i128::from(cents);
+        }
+        Ok(differences)
+    }
+
+    fn reconciled_revenue_cents(
+        revenue_cents: i64,
+        guard_revenue_cents: i64,
+        difference: Option<i128>,
+    ) -> i64 {
+        let Some(difference) = difference else {
+            return revenue_cents;
+        };
+        let guard = i128::from(guard_revenue_cents) + difference;
+        let total = i128::from(revenue_cents) + difference;
+        if guard < 0 || total < guard {
+            return revenue_cents;
+        }
+        i64::try_from(total).unwrap_or(revenue_cents)
     }
 
     pub async fn update_live_session_stats(
@@ -5167,6 +5328,38 @@ mod tests {
         }
     }
 
+    async fn insert_revenue_session(
+        store: &SqliteStore,
+        streamer_id: i64,
+        streamer_name: &str,
+        room_id: &str,
+        started_at: DateTime<Utc>,
+        revenue_cents: i64,
+    ) {
+        let session = store
+            .ensure_live_session(
+                streamer_id,
+                room_id,
+                streamer_name,
+                "收入测试直播",
+                None,
+                started_at,
+                Utc::now(),
+            )
+            .await
+            .expect("revenue session");
+        store
+            .update_live_session_stats(
+                session.id,
+                &LiveSessionStats {
+                    revenue_cents,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("revenue stats");
+    }
+
     pub(super) async fn remove_test_directory_when_released(path: &Path) {
         let mut last_error = None;
         for _ in 0..20 {
@@ -6199,6 +6392,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_revenue_summaries_include_idle_streamers_and_period_boundaries() {
+        let store = SqliteStore::in_memory().await.expect("store");
+        let first = store
+            .add_subscription(&add_input("301", "收入主播甲"))
+            .await
+            .expect("first streamer");
+        let second = store
+            .add_subscription(&add_input("302", "收入主播乙"))
+            .await
+            .expect("second streamer");
+        let idle = store
+            .add_subscription(&add_input("303", "暂无直播主播"))
+            .await
+            .expect("idle streamer");
+
+        insert_revenue_session(
+            &store,
+            first.id,
+            &first.name,
+            "30101",
+            parse_ts("2025-12-31T15:30:00Z").unwrap(),
+            800,
+        )
+        .await;
+        insert_revenue_session(
+            &store,
+            first.id,
+            &first.name,
+            "30102",
+            parse_ts("2026-11-20T02:00:00Z").unwrap(),
+            400,
+        )
+        .await;
+        insert_revenue_session(
+            &store,
+            first.id,
+            &first.name,
+            "30103",
+            parse_ts("2026-12-01T02:00:00Z").unwrap(),
+            200,
+        )
+        .await;
+        insert_revenue_session(
+            &store,
+            first.id,
+            &first.name,
+            "30104",
+            parse_ts("2026-12-03T10:00:00Z").unwrap(),
+            100,
+        )
+        .await;
+        insert_revenue_session(
+            &store,
+            second.id,
+            &second.name,
+            "30201",
+            parse_ts("2026-12-04T00:00:00Z").unwrap(),
+            50,
+        )
+        .await;
+
+        let summaries = store
+            .list_live_revenue_summaries(
+                parse_ts("2026-12-03T16:00:00Z").unwrap(),
+                parse_ts("2026-11-29T16:00:00Z").unwrap(),
+                parse_ts("2026-11-30T16:00:00Z").unwrap(),
+                parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                None,
+            )
+            .await
+            .expect("revenue summaries");
+        assert_eq!(summaries.len(), 3);
+
+        let first_summary = summaries
+            .iter()
+            .find(|summary| summary.streamer_id == first.id)
+            .expect("first summary");
+        assert_eq!(first_summary.day_cents, 0);
+        assert_eq!(first_summary.week_cents, 300);
+        assert_eq!(first_summary.month_cents, 300);
+        assert_eq!(first_summary.year_cents, 700);
+        assert!(first_summary.last_updated_at.is_some());
+
+        let second_summary = summaries
+            .iter()
+            .find(|summary| summary.streamer_id == second.id)
+            .expect("second summary");
+        assert_eq!(second_summary.day_cents, 50);
+        assert_eq!(second_summary.week_cents, 50);
+        assert_eq!(second_summary.month_cents, 50);
+        assert_eq!(second_summary.year_cents, 50);
+
+        let idle_summary = summaries
+            .iter()
+            .find(|summary| summary.streamer_id == idle.id)
+            .expect("idle summary");
+        assert_eq!(idle_summary.day_cents, 0);
+        assert_eq!(idle_summary.week_cents, 0);
+        assert_eq!(idle_summary.month_cents, 0);
+        assert_eq!(idle_summary.year_cents, 0);
+        assert!(idle_summary.last_updated_at.is_none());
+
+        let filtered = store
+            .list_live_revenue_summaries(
+                parse_ts("2026-12-03T16:00:00Z").unwrap(),
+                parse_ts("2026-11-29T16:00:00Z").unwrap(),
+                parse_ts("2026-11-30T16:00:00Z").unwrap(),
+                parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                Some(second.id),
+            )
+            .await
+            .expect("filtered revenue summary");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].streamer_id, second.id);
+        assert_eq!(filtered[0].year_cents, 50);
+    }
+
+    #[tokio::test]
+    async fn live_revenue_week_includes_previous_year_days() {
+        let store = SqliteStore::in_memory().await.expect("store");
+        let streamer = store
+            .add_subscription(&add_input("304", "跨年周主播"))
+            .await
+            .expect("streamer");
+        insert_revenue_session(
+            &store,
+            streamer.id,
+            &streamer.name,
+            "30401",
+            parse_ts("2025-12-30T02:00:00Z").unwrap(),
+            900,
+        )
+        .await;
+
+        let summaries = store
+            .list_live_revenue_summaries(
+                parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                parse_ts("2025-12-28T16:00:00Z").unwrap(),
+                parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                None,
+            )
+            .await
+            .expect("cross-year revenue summary");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].day_cents, 0);
+        assert_eq!(summaries[0].week_cents, 900);
+        assert_eq!(summaries[0].month_cents, 0);
+        assert_eq!(summaries[0].year_cents, 0);
+        assert!(summaries[0].last_updated_at.is_some());
+    }
+
+    #[tokio::test]
     async fn reconciles_duplicate_toast_versions_in_session_list_and_schedule() {
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
@@ -6310,6 +6656,19 @@ mod tests {
             assert_eq!(row.guard_revenue_cents, 178_200);
             assert_eq!(row.revenue_cents, 492_610);
         }
+        let revenue_from = start - Duration::days(2);
+        let summaries = store
+            .list_live_revenue_summaries(
+                revenue_from.clone(),
+                revenue_from.clone(),
+                revenue_from.clone(),
+                revenue_from,
+                Some(streamer.id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].day_cents, 955_220);
     }
 
     #[tokio::test]

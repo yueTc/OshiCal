@@ -270,6 +270,27 @@ export interface LiveSession {
   createdAt: string;
   updatedAt: string;
 }
+
+export type RevenuePeriod = "day" | "week" | "month" | "year";
+
+export interface RevenueWindows {
+  dayFrom: string;
+  weekFrom: string;
+  monthFrom: string;
+  yearFrom: string;
+}
+
+export interface LiveRevenueSummary {
+  streamerId: number;
+  streamerName: string;
+  avatarUrl: string;
+  dayCents: number;
+  weekCents: number;
+  monthCents: number;
+  yearCents: number;
+  lastUpdatedAt: string | null;
+}
+
 export interface LiveOnlineSample {
   id: number;
   sessionId: number;

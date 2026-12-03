@@ -560,6 +560,19 @@ pub struct LiveSession {
     pub revision: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveRevenueSummary {
+    pub streamer_id: i64,
+    pub streamer_name: String,
+    pub avatar_url: String,
+    pub day_cents: i64,
+    pub week_cents: i64,
+    pub month_cents: i64,
+    pub year_cents: i64,
+    pub last_updated_at: Option<DateTime<Utc>>,
+}
+
 /// One checkpoint of a platform viewer metric: Bilibili public high-energy
 /// users or YouTube concurrent viewers. A missing observation is null, never a
 /// synthetic zero.

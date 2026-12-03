@@ -339,6 +339,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/schedules/{id}/cancel", post(cancel_schedule))
         .route("/api/live-sessions", get(list_live_sessions))
         .route(
+            "/api/live-revenue-summaries",
+            get(list_live_revenue_summaries),
+        )
+        .route(
             "/api/live-sessions/{id}/online-samples",
             get(list_live_online_samples),
         )
@@ -1182,6 +1186,32 @@ async fn list_live_sessions(
     ok(state
         .service
         .list_live_sessions(query.streamer_id, query.limit.unwrap_or(50))
+        .await?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveRevenueSummaryQuery {
+    day_from: String,
+    week_from: String,
+    month_from: String,
+    year_from: String,
+    streamer_id: Option<i64>,
+}
+
+async fn list_live_revenue_summaries(
+    State(state): State<AppState>,
+    Query(query): Query<LiveRevenueSummaryQuery>,
+) -> ApiResult {
+    ok(state
+        .service
+        .list_live_revenue_summaries(
+            parse_datetime(&query.day_from)?,
+            parse_datetime(&query.week_from)?,
+            parse_datetime(&query.month_from)?,
+            parse_datetime(&query.year_from)?,
+            query.streamer_id,
+        )
         .await?)
 }
 

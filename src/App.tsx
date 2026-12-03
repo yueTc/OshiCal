@@ -86,6 +86,7 @@ import type {
   LlmTestInput,
   LlmTestReport,
   LiveEventPayload,
+  LiveRevenueSummary,
   LiveStatus,
   NewScheduleInput,
   NewWeeklyScheduleRuleInput,
@@ -93,6 +94,7 @@ import type {
   ProxyTestReport,
   RefreshProgress,
   RefreshReport,
+  RevenueWindows,
   Schedule,
   SecretStatus,
   ServerEvent,
@@ -2467,6 +2469,21 @@ export default function App() {
           throw new Error("本地 API 不可用");
         }
         return localApi.refreshFans(streamerId);
+      },
+      revenueSummaries: async (
+        windows: RevenueWindows,
+        streamerId?: number,
+      ): Promise<LiveRevenueSummary[]> => {
+        if (serverMode) {
+          if (!serverApi) {
+            throw new Error("服务器未连接");
+          }
+          return serverApi.liveRevenueSummaries(windows, streamerId);
+        }
+        if (!localApi) {
+          throw new Error("本地 API 不可用");
+        }
+        return localApi.liveRevenueSummaries(windows, streamerId);
       },
       liveSessions: async (streamerId: number, limit: number) => {
         const streamer = subscriptions.find((item) => item.id === streamerId);
