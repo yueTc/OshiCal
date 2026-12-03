@@ -71,6 +71,19 @@ const server = createServer(async (req, res) => {
       if (req.headers.authorization !== "Bearer ui-fixture") return send("Unauthorized", 401);
       if (url.pathname === "/api/subscriptions") return send([streamer]);
       if (url.pathname === "/api/live-status") return send([currentLive]);
+      if (url.pathname === "/api/live-revenue-summaries") {
+        requests.push({ revenueQuery: Object.fromEntries(url.searchParams) });
+        return send([{
+          streamerId: streamer.id,
+          streamerName: streamer.name,
+          avatarUrl: streamer.avatarUrl,
+          dayCents: 120000,
+          weekCents: 220000,
+          monthCents: 320000,
+          yearCents: 420000,
+          lastUpdatedAt: iso(now),
+        }]);
+      }
       if (url.pathname === "/api/schedules") return send(schedules);
       if (url.pathname === "/api/settings") return send(settings);
       if (url.pathname === "/api/secrets/llm") return send({ apiKey: "", configured: false });
@@ -221,10 +234,68 @@ try {
   assert.equal(await page.getByRole("button", { name: `设置 ${streamer.name} 的固定周表`, exact: true }).count(), 0);
   await more.click();
   await moreMenu.waitFor();
-  assert.deepEqual(await moreMenu.getByRole("menuitem").allTextContents(), ["设定周表", "设置别名", "查看最近直播", "进入个人主页"]);
+  assert.deepEqual(await moreMenu.getByRole("menuitem").allTextContents(), ["收入", "设定周表", "设置别名", "查看最近直播", "进入个人主页"]);
+  const waitRevenueResponse = () => page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/live-revenue-summaries" && response.ok();
+  });
+  const latestRevenueQuery = () => requests.filter((request) => request.revenueQuery).at(-1)?.revenueQuery;
+  const initialRevenueResponse = waitRevenueResponse();
+  await moreMenu.getByRole("menuitem", { name: "收入", exact: true }).click();
+  await initialRevenueResponse;
+  const revenueDetail = page.getByRole("dialog", { name: `收入统计 · ${streamer.name}`, exact: true });
+  await revenueDetail.waitFor();
+  assert.ok(latestRevenueQuery());
+  for (const key of ["dayFrom", "dayTo", "weekFrom", "weekTo", "monthFrom", "monthTo", "yearFrom", "yearTo"]) {
+    assert.ok(latestRevenueQuery()[key], `收入请求缺少 ${key}`);
+  }
+  const dayResponse = waitRevenueResponse();
+  await revenueDetail.getByLabel("选择单日收入日期", { exact: true }).fill("2026-10-05");
+  await dayResponse;
+  assert.equal(new Date(latestRevenueQuery().dayFrom).toISOString(), "2026-10-04T16:00:00.000Z");
+  assert.equal(new Date(latestRevenueQuery().dayTo).toISOString(), "2026-10-05T16:00:00.000Z");
+  const weekResponse = waitRevenueResponse();
+  await revenueDetail.getByLabel("选择周收入所属自然周", { exact: true }).fill("2026-10-07");
+  await weekResponse;
+  assert.equal(new Date(latestRevenueQuery().weekFrom).toISOString(), "2026-10-04T16:00:00.000Z");
+  assert.equal(new Date(latestRevenueQuery().weekTo).toISOString(), "2026-10-11T16:00:00.000Z");
+  const monthResponse = waitRevenueResponse();
+  await revenueDetail.getByLabel("选择月收入月份", { exact: true }).fill("2026-09");
+  await monthResponse;
+  assert.equal(new Date(latestRevenueQuery().monthFrom).toISOString(), "2026-08-31T16:00:00.000Z");
+  assert.equal(new Date(latestRevenueQuery().monthTo).toISOString(), "2026-09-30T16:00:00.000Z");
+  const recentWeekResponse = waitRevenueResponse();
+  await revenueDetail.getByRole("button", { name: "最近 7 天", exact: true }).click();
+  await recentWeekResponse;
+  assert.equal(new Date(latestRevenueQuery().weekTo).getTime() - new Date(latestRevenueQuery().weekFrom).getTime(), 7 * 86400_000);
+  assert.equal(await revenueDetail.getByRole("button", { name: "最近 7 天", exact: true }).getAttribute("aria-pressed"), "true");
+  const recentMonthResponse = waitRevenueResponse();
+  await revenueDetail.getByRole("button", { name: "最近 31 天", exact: true }).click();
+  await recentMonthResponse;
+  assert.equal(new Date(latestRevenueQuery().monthTo).getTime() - new Date(latestRevenueQuery().monthFrom).getTime(), 31 * 86400_000);
+  assert.equal(await revenueDetail.getByRole("button", { name: "最近 31 天", exact: true }).getAttribute("aria-pressed"), "true");
+  assert.equal("streamerId" in latestRevenueQuery(), false);
+  await page.screenshot({ path: join(out, "creator-revenue-ranges.png"), fullPage: true });
+  await revenueDetail.getByRole("button", { name: "查看排行榜", exact: true }).click();
+  const revenueRanking = page.getByRole("dialog", { name: "主播收入排行榜", exact: true });
+  await revenueRanking.waitFor();
+  const revenueTable = revenueRanking.getByRole("table", { name: "主播收入排行榜", exact: true });
+  await revenueTable.waitFor();
+  for (const heading of ["单日收入", "周收入", "月收入", "年收入"]) {
+    assert.equal(await revenueTable.getByRole("columnheader", { name: heading, exact: true }).count(), 1);
+  }
+  const rankingText = await revenueTable.innerText();
+  assert.match(rankingText, new RegExp(streamer.name));
+  assert.match(rankingText, /当前/);
+  const rangeSummary = await revenueRanking.getByLabel("当前收入统计区间", { exact: true }).innerText();
+  for (const label of ["单日", "周", "月", "年"]) assert.match(rangeSummary, new RegExp(label));
+  await page.screenshot({ path: join(out, "creator-revenue-ranking.png"), fullPage: true });
+  await revenueRanking.locator(".modal-footer").getByRole("button", { name: "返回收入详情", exact: true }).click();
+  await revenueDetail.waitFor();
+  await revenueDetail.locator(".modal-footer").getByRole("button", { name: "关闭", exact: true }).click();
+  await revenueDetail.waitFor({ state: "hidden" });
   await more.click();
-  await moreMenu.waitFor({ state: "hidden" });
-  await more.click();
+  await moreMenu.waitFor();
   await page.keyboard.press("End");
   assert.equal(await moreMenu.getByRole("menuitem", { name: "进入个人主页", exact: true }).evaluate((el) => el === document.activeElement), true);
   await page.keyboard.press("ArrowUp");
@@ -240,7 +311,7 @@ try {
   assert.deepEqual(profileRequests, [`https://space.bilibili.com/${streamer.mid}`]);
   await profilePage.close();
   await moreMenu.waitFor({ state: "hidden" });
-  results.push("主页入口打开对应账号空间；四项菜单的 End、方向键及 Escape 还焦通过");
+  results.push("主页入口打开对应账号空间；五项菜单的 End、方向键及 Escape 还焦通过");
   for (const [entry, title] of [["设定周表", `${streamer.name} 的固定周表`], ["设置别名", `${streamer.name} 的识别别名`]]) {
     await more.click();
     await moreMenu.getByRole("menuitem", { name: entry, exact: true }).click();
