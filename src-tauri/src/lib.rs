@@ -1843,6 +1843,7 @@ async fn list_live_sessions(
         .map_err(map_error)
 }
 
+#[allow(clippy::too_many_arguments)] // Mirrors the HTTP revenue window query field-for-field.
 #[tauri::command]
 async fn list_live_revenue_summaries(
     state: State<'_, DesktopState>,

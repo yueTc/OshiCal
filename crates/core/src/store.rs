@@ -24,7 +24,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AddSubscription, ClientSyncState, DynamicPost, FanSnapshot, HealthState, LinkedAccount,
     LiveRevenueSummary, LiveSession, LiveSessionStats, LiveSnapshot, LiveStatus, NewSchedule,
-    NewWeeklyScheduleRule, Platform, RevenueWindows, Schedule, SourceSuppression, Streamer,
+    NewWeeklyScheduleRule, Platform, RevenueWindow, RevenueWindows, Schedule, SourceSuppression,
     SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
 };
 use crate::settings::SETTING_KEYS;
