@@ -24,8 +24,8 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AddSubscription, ClientSyncState, DynamicPost, FanSnapshot, HealthState, LinkedAccount,
     LiveRevenueSummary, LiveSession, LiveSessionStats, LiveSnapshot, LiveStatus, NewSchedule,
-    NewWeeklyScheduleRule, Platform, Schedule, SourceSuppression, Streamer, SyncMutation,
-    UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
+    NewWeeklyScheduleRule, Platform, RevenueWindows, Schedule, SourceSuppression, Streamer,
+    SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
 };
 use crate::settings::SETTING_KEYS;
 
@@ -3939,18 +3939,14 @@ impl SqliteStore {
 
     pub async fn list_live_revenue_summaries(
         &self,
-        day_from: DateTime<Utc>,
-        week_from: DateTime<Utc>,
-        month_from: DateTime<Utc>,
-        year_from: DateTime<Utc>,
+        windows: RevenueWindows,
         streamer_id: Option<i64>,
     ) -> AppResult<Vec<LiveRevenueSummary>> {
-        // 周起点可能跨月甚至跨年；场次先按四个周期中最早的起点读取，
-        // 再分别归入各周期，避免年初漏算上一自然周。
-        let join_from = [&day_from, &week_from, &month_from, &year_from]
-            .into_iter()
-            .min()
-            .expect("revenue windows are non-empty");
+        if !windows.is_valid() {
+            return Err(AppError::validation("收入统计区间的起点必须早于终点"));
+        }
+        // 周、月窗口可能独立选择，先取所有区间的并集边界，再逐周期归入。
+        let (join_from, join_to) = windows.join_bounds();
         let mut tx = self.pool.begin().await?;
         let streamers = sqlx::query_as::<_, LiveRevenueStreamerRow>(
             "SELECT id, name, avatar_url
@@ -3966,9 +3962,11 @@ impl SqliteStore {
             "SELECT id, streamer_id, started_at, updated_at, revenue_cents, guard_revenue_cents
              FROM live_sessions
              WHERE julianday(started_at) >= julianday(?)
+               AND julianday(started_at) < julianday(?)
                AND (? IS NULL OR streamer_id = ?)",
         )
         .bind(join_from.to_rfc3339())
+        .bind(join_to.to_rfc3339())
         .bind(streamer_id)
         .bind(streamer_id)
         .fetch_all(&mut *tx)
@@ -4010,34 +4008,40 @@ impl SqliteStore {
                 differences.get(&row.id).copied(),
             );
             let summary = &mut summaries[index];
-            if started_at >= day_from {
+            let mut included = false;
+            if windows.day.contains(started_at) {
                 summary.day_cents = summary
                     .day_cents
                     .checked_add(revenue_cents)
-                    .ok_or_else(|| AppError::validation("当日收入汇总金额溢出"))?;
+                    .ok_or_else(|| AppError::validation("单日收入汇总金额溢出"))?;
+                included = true;
             }
-            if started_at >= week_from {
+            if windows.week.contains(started_at) {
                 summary.week_cents = summary
                     .week_cents
                     .checked_add(revenue_cents)
-                    .ok_or_else(|| AppError::validation("本周收入汇总金额溢出"))?;
+                    .ok_or_else(|| AppError::validation("周收入汇总金额溢出"))?;
+                included = true;
             }
-            if started_at >= month_from {
+            if windows.month.contains(started_at) {
                 summary.month_cents = summary
                     .month_cents
                     .checked_add(revenue_cents)
-                    .ok_or_else(|| AppError::validation("本月收入汇总金额溢出"))?;
+                    .ok_or_else(|| AppError::validation("月收入汇总金额溢出"))?;
+                included = true;
             }
-            if started_at >= year_from {
+            if windows.year.contains(started_at) {
                 summary.year_cents = summary
                     .year_cents
                     .checked_add(revenue_cents)
-                    .ok_or_else(|| AppError::validation("今年收入汇总金额溢出"))?;
+                    .ok_or_else(|| AppError::validation("年收入汇总金额溢出"))?;
+                included = true;
             }
-            if summary
-                .last_updated_at
-                .as_ref()
-                .is_none_or(|current| &updated_at > current)
+            if included
+                && summary
+                    .last_updated_at
+                    .as_ref()
+                    .is_none_or(|current| &updated_at > current)
             {
                 summary.last_updated_at = Some(updated_at);
             }
@@ -5287,6 +5291,7 @@ fn ensure_setting_key_allowed(key: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::RevenueWindow;
     use crate::settings::{load_settings, save_settings, AppSettings, DataMode, ReasoningEffort};
     use chrono::Duration;
 
@@ -6455,10 +6460,24 @@ mod tests {
 
         let summaries = store
             .list_live_revenue_summaries(
-                parse_ts("2026-12-03T16:00:00Z").unwrap(),
-                parse_ts("2026-11-29T16:00:00Z").unwrap(),
-                parse_ts("2026-11-30T16:00:00Z").unwrap(),
-                parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                RevenueWindows {
+                    day: RevenueWindow {
+                        from: parse_ts("2026-12-03T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-04T16:00:00Z").unwrap(),
+                    },
+                    week: RevenueWindow {
+                        from: parse_ts("2026-11-29T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-06T16:00:00Z").unwrap(),
+                    },
+                    month: RevenueWindow {
+                        from: parse_ts("2026-11-30T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                    year: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                },
                 None,
             )
             .await
@@ -6496,10 +6515,24 @@ mod tests {
 
         let filtered = store
             .list_live_revenue_summaries(
-                parse_ts("2026-12-03T16:00:00Z").unwrap(),
-                parse_ts("2026-11-29T16:00:00Z").unwrap(),
-                parse_ts("2026-11-30T16:00:00Z").unwrap(),
-                parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                RevenueWindows {
+                    day: RevenueWindow {
+                        from: parse_ts("2026-12-03T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-04T16:00:00Z").unwrap(),
+                    },
+                    week: RevenueWindow {
+                        from: parse_ts("2026-11-29T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-06T16:00:00Z").unwrap(),
+                    },
+                    month: RevenueWindow {
+                        from: parse_ts("2026-11-30T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                    year: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                },
                 Some(second.id),
             )
             .await
@@ -6528,10 +6561,24 @@ mod tests {
 
         let summaries = store
             .list_live_revenue_summaries(
-                parse_ts("2025-12-31T16:00:00Z").unwrap(),
-                parse_ts("2025-12-28T16:00:00Z").unwrap(),
-                parse_ts("2025-12-31T16:00:00Z").unwrap(),
-                parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                RevenueWindows {
+                    day: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-01-01T16:00:00Z").unwrap(),
+                    },
+                    week: RevenueWindow {
+                        from: parse_ts("2025-12-28T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-01-04T16:00:00Z").unwrap(),
+                    },
+                    month: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-01-31T16:00:00Z").unwrap(),
+                    },
+                    year: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                },
                 None,
             )
             .await
@@ -6542,6 +6589,52 @@ mod tests {
         assert_eq!(summaries[0].month_cents, 0);
         assert_eq!(summaries[0].year_cents, 0);
         assert!(summaries[0].last_updated_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn live_revenue_windows_include_start_and_exclude_end() {
+        let store = SqliteStore::in_memory().await.expect("store");
+        let streamer = store
+            .add_subscription(&add_input("305", "区间边界主播"))
+            .await
+            .expect("streamer");
+        let from = parse_ts("2026-11-01T16:00:00Z").unwrap();
+        let to = parse_ts("2026-11-02T16:00:00Z").unwrap();
+        for (room_id, started_at, amount) in [
+            ("30501", from - Duration::seconds(1), 200),
+            ("30502", from, 50),
+            ("30503", from + Duration::minutes(30), 25),
+            ("30504", to, 100),
+        ] {
+            insert_revenue_session(
+                &store,
+                streamer.id,
+                &streamer.name,
+                room_id,
+                started_at,
+                amount,
+            )
+            .await;
+        }
+
+        let window = RevenueWindow { from, to };
+        let summaries = store
+            .list_live_revenue_summaries(
+                RevenueWindows {
+                    day: window,
+                    week: window,
+                    month: window,
+                    year: window,
+                },
+                None,
+            )
+            .await
+            .expect("boundary revenue summaries");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].day_cents, 75);
+        assert_eq!(summaries[0].week_cents, 75);
+        assert_eq!(summaries[0].month_cents, 75);
+        assert_eq!(summaries[0].year_cents, 75);
     }
 
     #[tokio::test]
@@ -6657,12 +6750,27 @@ mod tests {
             assert_eq!(row.revenue_cents, 492_610);
         }
         let revenue_from = start - Duration::days(2);
+        let revenue_to = start + Duration::days(2);
         let summaries = store
             .list_live_revenue_summaries(
-                revenue_from,
-                revenue_from,
-                revenue_from,
-                revenue_from,
+                RevenueWindows {
+                    day: RevenueWindow {
+                        from: revenue_from,
+                        to: revenue_to,
+                    },
+                    week: RevenueWindow {
+                        from: revenue_from,
+                        to: revenue_to,
+                    },
+                    month: RevenueWindow {
+                        from: revenue_from,
+                        to: revenue_to,
+                    },
+                    year: RevenueWindow {
+                        from: revenue_from,
+                        to: revenue_to,
+                    },
+                },
                 Some(streamer.id),
             )
             .await

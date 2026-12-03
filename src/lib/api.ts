@@ -422,9 +422,13 @@ export class ServerApi {
   ): Promise<LiveRevenueSummary[]> {
     const params = new URLSearchParams({
       dayFrom: windows.dayFrom,
+      dayTo: windows.dayTo,
       weekFrom: windows.weekFrom,
+      weekTo: windows.weekTo,
       monthFrom: windows.monthFrom,
+      monthTo: windows.monthTo,
       yearFrom: windows.yearFrom,
+      yearTo: windows.yearTo,
     });
     if (streamerId !== undefined) {
       params.set("streamerId", String(streamerId));
@@ -840,9 +844,13 @@ export class LocalApi {
   ): Promise<LiveRevenueSummary[]> {
     return invoke("list_live_revenue_summaries", {
       dayFrom: windows.dayFrom,
+      dayTo: windows.dayTo,
       weekFrom: windows.weekFrom,
+      weekTo: windows.weekTo,
       monthFrom: windows.monthFrom,
+      monthTo: windows.monthTo,
       yearFrom: windows.yearFrom,
+      yearTo: windows.yearTo,
       streamerId,
     });
   }
