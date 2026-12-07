@@ -69,13 +69,17 @@ export function Toggle({
 
 export function Modal({
   title,
+  ariaLabel,
+  headerAction,
   children,
   onClose,
   wide = false,
   footer,
   className,
 }: {
-  title: string;
+  title: ReactNode;
+  ariaLabel?: string;
+  headerAction?: ReactNode;
   children: ReactNode;
   onClose: () => void;
   wide?: boolean;
@@ -88,14 +92,17 @@ export function Modal({
         className={["modal", wide ? "modal-wide" : "", className].filter(Boolean).join(" ")}
         role="dialog"
         aria-modal="true"
-        aria-label={title}
+        aria-label={ariaLabel ?? (typeof title === "string" ? title : undefined)}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <header className="modal-header">
           <h2>{title}</h2>
-          <button className="icon-button" onClick={onClose} aria-label="关闭">
-            <X size={18} />
-          </button>
+          <div className="modal-header-actions">
+            {headerAction}
+            <button type="button" className="icon-button" onClick={onClose} aria-label="关闭">
+              <X size={18} />
+            </button>
+          </div>
         </header>
         <div className="modal-body">{children}</div>
         {footer ? <footer className="modal-footer">{footer}</footer> : null}

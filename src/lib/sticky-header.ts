@@ -13,10 +13,15 @@ export function useStickyHeader<T extends HTMLElement>() {
     if (!element) {
       return;
     }
+    const main = element.closest<HTMLElement>(".main-content");
     let frame = 0;
     const measure = () => {
       frame = 0;
-      const pinned = element.getBoundingClientRect().top <= 0.5;
+      const top = main && getComputedStyle(main).overflowY === "auto"
+        ? main.getBoundingClientRect().top
+        : 0;
+      const bounds = element.getBoundingClientRect();
+      const pinned = bounds.height > 0 && bounds.top <= top + 0.5;
       setStickyPinned((current) => (current === pinned ? current : pinned));
     };
     const schedule = () => {
@@ -26,8 +31,14 @@ export function useStickyHeader<T extends HTMLElement>() {
     };
     measure();
     window.addEventListener("scroll", schedule, { passive: true });
+    main?.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("resize", schedule);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
+    observer?.observe(element);
+    if (main) observer?.observe(main);
     return () => {
+      observer?.disconnect();
+      main?.removeEventListener("scroll", schedule);
       window.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
       if (frame) {

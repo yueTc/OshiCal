@@ -582,7 +582,8 @@ export default function ScheduleView({
       captureTimelineTopAnchor();
       scheduleTimelineMeasurement();
     };
-    const onWindowScroll = () => {
+    const main = viewport.closest(".main-content");
+    const onPageScroll = () => {
       scheduleTimelineMeasurement();
     };
     const onWindowResize = () => {
@@ -591,11 +592,13 @@ export default function ScheduleView({
       scheduleTimelineMeasurement();
     };
     viewport.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("scroll", onWindowScroll, { passive: true });
+    main?.addEventListener("scroll", onPageScroll, { passive: true });
+    window.addEventListener("scroll", onPageScroll, { passive: true });
     window.addEventListener("resize", onWindowResize);
     return () => {
       viewport.removeEventListener("scroll", onScroll);
-      window.removeEventListener("scroll", onWindowScroll);
+      main?.removeEventListener("scroll", onPageScroll);
+      window.removeEventListener("scroll", onPageScroll);
       window.removeEventListener("resize", onWindowResize);
     };
   }, [

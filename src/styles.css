@@ -149,13 +149,16 @@ h3 {
   overflow-x: clip;
 }
 
-.app-shell.is-desktop { --window-chrome-offset: 8px; }
+.app-shell.is-desktop {
+  --window-chrome-offset: 8px;
+  --window-chrome-height: 36px;
+}
 
 .window-chrome {
   position: fixed;
   inset: 0 0 auto;
   z-index: 100;
-  height: 36px;
+  height: var(--window-chrome-height);
   pointer-events: none;
 }
 
@@ -1360,7 +1363,8 @@ h3 {
   padding: 18px 20px;
 }
 .modal-header { border-bottom: 1px solid var(--border); }
-.modal-header h2 { font-size: 18px; }
+.modal-header h2 { min-width: 0; font-size: 18px; }
+.modal-header-actions { display: flex; flex: 0 0 auto; align-items: center; justify-content: flex-end; gap: 10px; }
 .modal-body { padding: 20px; }
 
 .modal.online-chart-modal,
@@ -1614,7 +1618,7 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .schedule-page { --sticky-header-lift: 10px; }
 .app-shell.is-desktop .creators-page,
 .app-shell.is-desktop .settings-page,
-.app-shell.is-desktop .schedule-page { --sticky-header-lift: 36px; }
+.app-shell.is-desktop .schedule-page { --sticky-header-lift: var(--window-chrome-height); }
 .sticky-page-header {
   position: sticky;
   top: 0;
@@ -1653,12 +1657,28 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
   padding-bottom: 14px;
 }
 .settings-sticky .page-header { margin-bottom: 0; }
+.schedule-sticky::before {
+  background: var(--surface-soft);
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  transition: none;
+}
 .schedule-sticky .page-header { margin-bottom: 14px; }
 .schedule-sticky .day-navigator { margin-bottom: 0; }
 /* 日程页主操作固定为白色；设置页的主题色实底按钮和选中图标统一继承白色前景。 */
 .schedule-sticky .button.primary { color: #ffffff; }
 .settings-page { --on-primary: #ffffff; }
 .creators-sticky .search-panel { margin-bottom: 0; }
+
+/* 桌面吸顶区始终挡住滚动内容，不依赖滚动事件触发的透明度变化。 */
+.app-shell.is-desktop :is(.creators-sticky, .schedule-sticky, .settings-sticky)::before {
+  top: 0;
+  background: var(--surface-soft);
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  opacity: 1;
+  transition: none;
+}
 .creator-list { display: grid; gap: 12px; min-width: 0; }
 .creator-card {
   display: grid;
@@ -1898,11 +1918,31 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .fan-history-row em { font-style: normal; font-variant-numeric: tabular-nums; text-align: right; }
 .fan-history-row.is-head span:last-child { text-align: right; }
 
+.modal.revenue-dialog {
+  position: relative;
+  width: min(780px, calc(100vw - 48px));
+  height: min(640px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.modal.revenue-dialog .modal-header,
+.modal.revenue-dialog .modal-footer { flex: 0 0 auto; }
+.modal.revenue-dialog .modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.modal.revenue-dialog .modal-body::-webkit-scrollbar { display: none; }
+.modal.revenue-dialog::-webkit-scrollbar { display: none; }
+.revenue-dialog-title { display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
+.revenue-dialog-title strong { overflow: hidden; font-size: 16px; text-overflow: ellipsis; white-space: nowrap; }
 .revenue-modal { display: grid; gap: 14px; }
-.revenue-detail-head { display: flex; align-items: center; gap: 12px; }
-.revenue-detail-head > div { display: grid; gap: 3px; min-width: 0; }
-.revenue-detail-head strong { font-size: 16px; }
-.revenue-detail-head span { color: var(--faint); font-size: 11px; }
 .revenue-basis-note {
   display: flex;
   align-items: flex-start;
@@ -1961,10 +2001,7 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .revenue-loading { grid-auto-flow: column; min-height: 86px; }
 .revenue-empty svg { color: var(--primary); }
 .revenue-empty strong { color: var(--text); font-size: 14px; }
-.revenue-ranking-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.revenue-ranking-head > div:first-child { display: grid; gap: 3px; min-width: 0; }
-.revenue-ranking-head strong { font-size: 15px; }
-.revenue-ranking-head span { color: var(--faint); font-size: 11px; }
+
 .revenue-range-summary {
   display: flex;
   flex-wrap: wrap;
@@ -1986,14 +2023,17 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
   border: 1px solid var(--border);
   border-radius: 12px;
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
-.revenue-ranking-table { width: 100%; min-width: 650px; border-collapse: separate; border-spacing: 0; font-size: 11px; }
+.revenue-ranking-scroll::-webkit-scrollbar { display: none; }
+.revenue-ranking-table { width: 100%; min-width: 650px; table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 11px; }
 .revenue-ranking-table th,
 .revenue-ranking-table td { padding: 9px 11px; border-bottom: 1px solid rgba(99, 73, 86, .08); }
 .revenue-ranking-table thead th {
   position: sticky;
   top: 0;
-  z-index: 1;
+  z-index: 3;
   color: var(--faint);
   background: var(--surface-soft);
   font-size: 10px;
@@ -2004,6 +2044,8 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .revenue-ranking-table thead th.is-active { color: var(--primary-strong); }
 .revenue-ranking-table th:nth-child(1),
 .revenue-ranking-table td:nth-child(1) { width: 54px; text-align: center; }
+.revenue-ranking-table th:nth-child(2),
+.revenue-ranking-table td:nth-child(2) { width: 145px; max-width: 145px; }
 .revenue-ranking-table th:nth-child(n+3),
 .revenue-ranking-table td:nth-child(n+3) { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .revenue-ranking-table tbody tr:last-child td { border-bottom: 0; }
@@ -2024,9 +2066,184 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 }
 .revenue-rank.is-top { color: #8a5a0b; background: #fff1d5; }
 .revenue-ranking-streamer { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.revenue-ranking-streamer strong { overflow: hidden; color: var(--text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.revenue-ranking-streamer strong { min-width: 0; overflow: hidden; color: var(--text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .revenue-ranking-streamer em { padding: 2px 5px; color: var(--primary-strong); background: var(--primary-soft); border-radius: 999px; font-size: 9px; font-style: normal; }
 
+
+.modal.revenue-dialog.revenue-ranking-dialog {
+  overflow: visible;
+}
+.modal.revenue-dialog.revenue-ranking-dialog .modal-body { overflow: visible; }
+.revenue-ranking-controls { display: inline-flex; align-items: center; gap: 6px; }
+.revenue-time-trigger {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  padding: 0;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  transition: color .16s ease, background .16s ease, border-color .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+.revenue-time-trigger:hover,
+.revenue-time-trigger:focus-visible {
+  color: var(--primary-strong);
+  background: var(--surface-soft);
+  border-color: var(--border-strong);
+  outline: none;
+  transform: translateY(-1px);
+}
+.revenue-time-trigger.is-open {
+  color: var(--on-primary);
+  background: var(--primary);
+  border-color: var(--primary);
+  box-shadow: 0 4px 12px rgba(var(--primary-rgb), .22);
+}
+.revenue-ranking-layout {
+  position: relative;
+  display: block;
+  height: 100%;
+  min-height: 100%;
+}
+.revenue-ranking-main {
+  min-width: 0;
+  padding-right: 0;
+}
+.revenue-time-panel {
+  position: absolute;
+  left: calc(100% + 32px);
+  top: -20px;
+  bottom: -20px;
+  z-index: 6;
+  width: 236px;
+  min-width: 0;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: 0 24px 64px rgba(var(--shadow-rgb), .16), 0 2px 8px rgba(var(--shadow-rgb), .06);
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    opacity .16s ease,
+    transform .28s cubic-bezier(.2, .78, .22, 1),
+    border-color .18s ease,
+    box-shadow .22s ease;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.revenue-time-panel::-webkit-scrollbar { display: none; }
+.revenue-time-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.revenue-time-panel-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  color: var(--primary-strong);
+  background: var(--primary-soft);
+  border-radius: 50%;
+}
+.revenue-time-panel-head > div { display: grid; gap: 2px; min-width: 0; }
+.revenue-time-panel-head strong { font-size: 13px; }
+.revenue-time-panel-head span { color: var(--faint); font-size: 9px; line-height: 1.4; }
+.revenue-time-panel-close {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 0;
+  color: var(--faint);
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  transition: color .16s ease, background .16s ease;
+}
+.revenue-time-panel-close:hover,
+.revenue-time-panel-close:focus-visible { color: var(--text); background: var(--surface-soft); outline: none; }
+.revenue-time-panel-list { display: flex; flex-direction: column; min-height: 0; }
+.revenue-time-row {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 9px 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+.revenue-time-row:last-child { border-bottom: 0; }
+.revenue-time-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+.revenue-time-row-head strong { flex: 0 0 auto; color: var(--text); font-size: 10.5px; }
+.revenue-time-row-head em { overflow: hidden; color: var(--faint); font-size: 8.5px; font-style: normal; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.revenue-time-row .revenue-range-modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  background: var(--surface-soft);
+  border-radius: 8px;
+}
+.revenue-time-row .revenue-range-modes button {
+  min-width: 0;
+  min-height: 24px;
+  padding-inline: 4px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  font-size: 8.5px;
+}
+.revenue-time-row .revenue-range-modes button:hover { color: var(--primary-strong); border-color: transparent; }
+.revenue-time-row .revenue-range-modes button.active {
+  color: var(--primary-strong);
+  background: var(--surface);
+  box-shadow: 0 1px 3px rgba(var(--shadow-rgb), .10);
+}
+.revenue-time-row .revenue-range-field { gap: 4px; }
+.revenue-time-row .revenue-range-field > span { font-size: 8.5px; }
+.revenue-time-row .revenue-range-field input {
+  min-height: 31px;
+  padding: 2px 8px;
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  border-color: var(--border);
+  border-radius: 8px;
+  font-size: 9.5px;
+}
+.revenue-time-row .revenue-range-field input:focus-visible {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(var(--primary-rgb), .10);
+  outline: none;
+}
+.revenue-time-row.is-static { gap: 4px; }
+.revenue-time-static { color: var(--faint); font-size: 9px; line-height: 1.45; }
+.revenue-time-loading { display: flex; align-items: center; justify-content: flex-end; gap: 5px; min-height: 27px; margin-top: auto; padding-top: 8px; color: var(--muted); font-size: 9px; }
+.revenue-ranking-layout.is-time-panel-collapsed .revenue-time-panel {
+  opacity: 0;
+  transform: translateX(-16px) scaleX(.97);
+  pointer-events: none;
+  box-shadow: 0 10px 30px rgba(var(--shadow-rgb), .06);
+}
+
+@media (max-width: 1180px) {
+  .modal.revenue-dialog.revenue-ranking-dialog { transform: translateX(-126px); }
+}
 .weekly-modal-head {
   display: flex;
   align-items: center;
@@ -2104,6 +2321,253 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 }
 .settings-section-heading strong { color: var(--text); font-size: 13px; }
 .settings-section-heading span { color: var(--muted); font-size: 11px; line-height: 1.55; }
+
+.appearance-subhead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 2px 2px 10px;
+}
+
+.appearance-subhead > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.appearance-subhead strong {
+  color: var(--text);
+  font-size: 12px;
+}
+
+.appearance-subhead span {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.appearance-subhead .appearance-native-note {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  color: var(--primary-strong);
+  background: var(--primary-soft);
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.appearance-color-heading {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.appearance-material-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.appearance-material {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 9px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  text-align: left;
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.appearance-material:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.appearance-material.active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+.appearance-material-preview {
+  position: relative;
+  flex: 0 0 72px;
+  width: 72px;
+  height: 54px;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 82% 6%, color-mix(in srgb, var(--primary) 34%, transparent), transparent 44%),
+    linear-gradient(135deg, var(--surface-soft), var(--bg));
+  border: 1px solid color-mix(in srgb, var(--border-strong) 78%, transparent);
+  border-radius: 10px;
+}
+
+.appearance-material-preview i {
+  position: absolute;
+  display: block;
+  border-radius: 5px;
+}
+
+.appearance-material-preview i:nth-child(1) {
+  top: 6px;
+  bottom: 6px;
+  left: 5px;
+  width: 15px;
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+}
+
+.appearance-material-preview i:nth-child(2) {
+  top: 7px;
+  right: 7px;
+  left: 25px;
+  height: 18px;
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
+  box-shadow: 0 3px 8px color-mix(in srgb, var(--shadow-rgb) 12%, transparent);
+}
+
+.appearance-material-preview i:nth-child(3) {
+  right: 23px;
+  bottom: 7px;
+  left: 25px;
+  height: 13px;
+  background: color-mix(in srgb, var(--primary-soft) 72%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary) 22%, transparent);
+}
+
+.appearance-material-preview.soft {
+  box-shadow: inset 0 0 18px rgba(var(--primary-rgb), .08);
+}
+
+.appearance-material-preview.acrylic {
+  background:
+    radial-gradient(circle at 82% 6%, color-mix(in srgb, var(--primary) 62%, transparent), transparent 42%),
+    linear-gradient(135deg, color-mix(in srgb, var(--surface-strong) 76%, transparent), color-mix(in srgb, var(--primary-soft) 48%, transparent));
+}
+
+.appearance-material-preview.acrylic i {
+  backdrop-filter: blur(5px) saturate(150%);
+  background: rgba(255, 255, 255, .46);
+  border-color: rgba(255, 255, 255, .62);
+  box-shadow: 0 4px 11px rgba(47, 25, 39, .12), inset 0 1px 0 rgba(255, 255, 255, .7);
+}
+
+.appearance-material-preview.mica {
+  background:
+    repeating-linear-gradient(135deg, rgba(255, 255, 255, .16) 0 1px, transparent 1px 4px),
+    radial-gradient(circle at 78% 10%, color-mix(in srgb, var(--primary) 24%, transparent), transparent 48%),
+    color-mix(in srgb, var(--bg) 88%, var(--surface));
+}
+
+.appearance-material-preview.mica i {
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  border-color: color-mix(in srgb, var(--border-strong) 72%, rgba(255, 255, 255, .45));
+}
+
+.appearance-material-preview.glass {
+  background:
+    radial-gradient(circle at 82% 8%, color-mix(in srgb, var(--primary) 70%, transparent), transparent 38%),
+    linear-gradient(145deg, rgba(255, 255, 255, .1), color-mix(in srgb, var(--primary-soft) 58%, transparent));
+}
+
+.appearance-material-preview.glass i {
+  backdrop-filter: blur(6px) saturate(175%);
+  background: rgba(255, 255, 255, .32);
+  border-color: rgba(255, 255, 255, .74);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .88), 0 5px 13px rgba(47, 25, 39, .12);
+}
+
+.appearance-material-preview.paper {
+  background:
+    repeating-linear-gradient(0deg, rgba(92, 67, 50, .055) 0 1px, transparent 1px 3px),
+    linear-gradient(135deg, #fffdf7, color-mix(in srgb, var(--surface-soft) 64%, #efe4d2));
+}
+
+.appearance-material-preview.paper i {
+  background: #fffdf8;
+  border-color: rgba(121, 94, 68, .2);
+  box-shadow: 0 2px 4px rgba(79, 55, 34, .08);
+}
+
+.appearance-material-preview.neon {
+  background:
+    radial-gradient(circle at 78% 12%, rgba(255, 57, 188, .72), transparent 42%),
+    radial-gradient(circle at 15% 88%, rgba(41, 210, 255, .52), transparent 38%),
+    #100c1c;
+  border-color: rgba(255, 255, 255, .16);
+}
+
+.appearance-material-preview.neon i {
+  background: rgba(19, 14, 33, .78);
+  border-color: rgba(66, 224, 255, .5);
+  box-shadow: 0 0 8px rgba(66, 224, 255, .2);
+}
+
+.appearance-material-preview.neon i:nth-child(3) {
+  background: rgba(255, 57, 188, .2);
+  border-color: rgba(255, 98, 205, .7);
+  box-shadow: 0 0 10px rgba(255, 57, 188, .38);
+}
+
+.appearance-material-preview.focus {
+  background: var(--surface-soft);
+}
+
+.appearance-material-preview.focus i {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  border-radius: 3px;
+  box-shadow: none;
+}
+
+.appearance-material-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.appearance-material-copy > span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.appearance-material-copy strong {
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.appearance-material-copy em {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  color: var(--primary-strong);
+  background: var(--primary-soft);
+  border-radius: 999px;
+  font-size: 8px;
+  font-style: normal;
+  font-weight: 700;
+}
+
+.appearance-material-copy small {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 9px;
+  line-height: 1.35;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 
 .appearance-presets {
   display: grid;
@@ -2348,6 +2812,7 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 }
 
 @media (max-width: 960px) {
+  .appearance-material-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .appearance-presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .appearance-color-grid { grid-template-columns: 1fr; }
   .appearance-reset { width: fit-content; }
@@ -2744,9 +3209,25 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
   .revenue-stat-card em { grid-column: 1 / -1; }
   .revenue-stat-card strong { font-size: 20px; }
   .revenue-updated { text-align: left; }
-  .revenue-ranking-head { align-items: stretch; flex-direction: column; }
-  .revenue-period-switch { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
-  .revenue-period-switch button { min-width: 0; padding-inline: 4px; }
+  .modal-header-actions { gap: 6px; }
+  .revenue-period-switch { flex: 0 0 auto; }
+  .revenue-period-switch button { min-width: 0; padding-inline: 7px; }
+  .modal.revenue-dialog { width: min(720px, calc(100vw - 24px)); }
+  .modal.revenue-dialog.revenue-ranking-dialog {
+    overflow: hidden;
+    transform: none;
+  }
+  .modal.revenue-dialog.revenue-ranking-dialog .modal-body { overflow-y: auto; }
+  .revenue-time-panel {
+    top: -20px;
+    right: -20px;
+    bottom: -20px;
+    left: auto;
+    z-index: 9;
+    width: min(272px, calc(100% - 24px));
+    background: var(--surface);
+    box-shadow: -18px 0 36px rgba(var(--shadow-rgb), .12);
+  }
   .avatar-lg { width: 54px; height: 54px; }
 }
 
@@ -3187,4 +3668,403 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
   .creators-sticky .search-input .search-field { flex-basis: 100%; }
   .creators-sticky .search-input > .button { flex: 1 1 120px; }
   .creators-sticky .youtube-direct-add { flex-basis: 100%; justify-content: center; }
+}
+
+/* 外观材质：配色负责颜色，材质负责透明度、模糊、纹理和阴影。 */
+html[data-appearance-style] {
+  background: transparent;
+}
+
+html[data-appearance-style="acrylic"] {
+  --material-card-bg: linear-gradient(145deg, color-mix(in srgb, var(--surface) 78%, transparent), color-mix(in srgb, var(--surface-soft) 62%, transparent));
+  --material-card-border: color-mix(in srgb, var(--border) 54%, rgba(255, 255, 255, .66));
+  --material-card-shadow: inset 0 1px 0 rgba(255, 255, 255, .5), 0 12px 34px rgba(var(--shadow-rgb), .12);
+  --material-card-filter: blur(24px) saturate(155%);
+  --material-sidebar-bg: color-mix(in srgb, var(--surface) 66%, transparent);
+  --material-sidebar-filter: blur(32px) saturate(165%);
+  --material-control-bg: color-mix(in srgb, var(--surface) 62%, transparent);
+  --material-control-filter: blur(18px) saturate(145%);
+}
+
+html[data-appearance-style="mica"] {
+  --material-card-bg: color-mix(in srgb, var(--surface) 88%, transparent);
+  --material-card-border: color-mix(in srgb, var(--border) 86%, rgba(255, 255, 255, .38));
+  --material-card-shadow: inset 0 1px 0 rgba(255, 255, 255, .34), 0 7px 22px rgba(var(--shadow-rgb), .06);
+  --material-card-filter: blur(10px) saturate(112%);
+  --material-sidebar-bg: color-mix(in srgb, var(--surface) 84%, transparent);
+  --material-sidebar-filter: blur(14px) saturate(112%);
+  --material-control-bg: color-mix(in srgb, var(--surface) 82%, transparent);
+  --material-control-filter: blur(9px) saturate(108%);
+}
+
+html[data-appearance-style="glass"] {
+  --material-card-bg: linear-gradient(145deg, color-mix(in srgb, var(--surface) 58%, transparent), color-mix(in srgb, var(--surface-soft) 42%, transparent));
+  --material-card-border: color-mix(in srgb, var(--border) 38%, rgba(255, 255, 255, .78));
+  --material-card-shadow: inset 0 1px 0 rgba(255, 255, 255, .66), 0 14px 38px rgba(var(--shadow-rgb), .13);
+  --material-card-filter: blur(30px) saturate(175%);
+  --material-sidebar-bg: color-mix(in srgb, var(--surface) 52%, transparent);
+  --material-sidebar-filter: blur(38px) saturate(180%);
+  --material-control-bg: color-mix(in srgb, var(--surface) 48%, transparent);
+  --material-control-filter: blur(24px) saturate(165%);
+}
+
+html[data-appearance-style="paper"] {
+  --material-card-bg: color-mix(in srgb, var(--surface) 96%, #fff8ec);
+  --material-card-border: color-mix(in srgb, var(--border) 78%, #cbb79f);
+  --material-card-shadow: inset 0 1px 0 rgba(255, 255, 255, .72), 0 3px 9px rgba(72, 48, 30, .055);
+  --material-card-filter: none;
+  --material-sidebar-bg: color-mix(in srgb, var(--surface) 96%, #fff8ec);
+  --material-sidebar-filter: none;
+  --material-control-bg: color-mix(in srgb, var(--surface-soft) 88%, #fffdf8);
+  --material-control-filter: none;
+}
+
+html[data-appearance-style="neon"] {
+  --material-card-bg: linear-gradient(145deg, color-mix(in srgb, var(--surface) 86%, transparent), color-mix(in srgb, var(--primary-soft) 24%, transparent));
+  --material-card-border: color-mix(in srgb, var(--primary) 38%, var(--border));
+  --material-card-shadow: 0 0 0 1px rgba(var(--primary-rgb), .06), 0 12px 32px rgba(var(--primary-rgb), .14), inset 0 1px 0 rgba(255, 255, 255, .3);
+  --material-card-filter: blur(14px) saturate(135%);
+  --material-sidebar-bg: color-mix(in srgb, var(--surface) 82%, transparent);
+  --material-sidebar-filter: blur(20px) saturate(130%);
+  --material-control-bg: color-mix(in srgb, var(--surface) 72%, transparent);
+  --material-control-filter: blur(14px) saturate(130%);
+}
+
+html[data-appearance-style="focus"] {
+  --radius-lg: 12px;
+  --radius: 11px;
+  --radius-sm: 8px;
+  --shadow: none;
+  --shadow-soft: none;
+  --material-card-bg: var(--surface);
+  --material-card-border: var(--border-strong);
+  --material-card-shadow: 0 0 0 transparent;
+  --material-card-filter: none;
+  --material-sidebar-bg: var(--surface);
+  --material-sidebar-filter: none;
+  --material-control-bg: var(--surface-soft);
+  --material-control-filter: none;
+}
+
+html[data-appearance-style="acrylic"] body {
+  background:
+    radial-gradient(circle at 86% 4%, rgba(var(--primary-rgb), .2), transparent 25rem),
+    radial-gradient(circle at 8% 92%, rgba(var(--primary-rgb), .18), transparent 29rem),
+    linear-gradient(145deg, color-mix(in srgb, var(--bg) 84%, transparent), color-mix(in srgb, var(--surface-soft) 58%, transparent));
+  background-attachment: fixed;
+}
+
+html[data-appearance-style="mica"] body {
+  background:
+    repeating-linear-gradient(135deg, rgba(255, 255, 255, .1) 0 1px, transparent 1px 5px),
+    radial-gradient(circle at 88% 6%, rgba(var(--primary-rgb), .1), transparent 28rem),
+    color-mix(in srgb, var(--bg) 93%, transparent);
+  background-attachment: fixed;
+}
+
+html[data-appearance-style="glass"] body {
+  background:
+    radial-gradient(circle at 82% 2%, rgba(var(--primary-rgb), .28), transparent 24rem),
+    radial-gradient(circle at 4% 96%, color-mix(in srgb, var(--primary) 24%, transparent), transparent 27rem),
+    linear-gradient(145deg, color-mix(in srgb, var(--bg) 64%, transparent), color-mix(in srgb, var(--surface-soft) 38%, transparent));
+  background-attachment: fixed;
+}
+
+html[data-appearance-style="paper"] body {
+  background:
+    repeating-linear-gradient(0deg, rgba(88, 62, 43, .035) 0 1px, transparent 1px 4px),
+    radial-gradient(circle at 86% 4%, rgba(var(--primary-rgb), .08), transparent 25rem),
+    linear-gradient(180deg, color-mix(in srgb, var(--bg) 94%, #fffdf8), var(--bg));
+}
+
+html[data-appearance-style="neon"] body {
+  background:
+    radial-gradient(circle at 84% 5%, rgba(var(--primary-rgb), .26), transparent 23rem),
+    radial-gradient(circle at 10% 94%, rgba(55, 219, 255, .14), transparent 25rem),
+    linear-gradient(145deg, color-mix(in srgb, var(--bg) 90%, #080612), color-mix(in srgb, var(--bg) 82%, #151024));
+  background-attachment: fixed;
+}
+
+html[data-appearance-style="focus"] body {
+  background:
+    radial-gradient(circle at 88% 3%, rgba(var(--primary-rgb), .055), transparent 24rem),
+    var(--bg);
+}
+
+html[data-appearance-style]:not([data-appearance-style="soft"]) .sidebar {
+  background: var(--material-sidebar-bg);
+  border-right-color: var(--material-card-border);
+  backdrop-filter: var(--material-sidebar-filter);
+}
+
+html[data-appearance-style]:not([data-appearance-style="soft"]) :is(
+  .settings-card,
+  .schedule-card,
+  .day-navigator,
+  .appearance-preset,
+  .appearance-material,
+  .appearance-custom,
+  .weekly-rule-card,
+  .update-details,
+  .empty-state,
+  .day-empty,
+  .weekly-empty,
+  .login-card,
+  .fan-chart-wrap,
+  .revenue-stat-card,
+  .live-stat-grid > div
+) {
+  background: var(--material-card-bg);
+  border-color: var(--material-card-border);
+  box-shadow: var(--material-card-shadow);
+  backdrop-filter: var(--material-card-filter);
+}
+
+html[data-appearance-style]:not([data-appearance-style="soft"]) :is(
+  .segmented,
+  .calendar-width-control,
+  .appearance-color-input,
+  .button.secondary
+) {
+  background: var(--material-control-bg);
+  backdrop-filter: var(--material-control-filter);
+}
+
+html[data-appearance-style]:not([data-appearance-style="soft"]) :is(
+  .appearance-preset,
+  .appearance-material
+):hover {
+  border-color: var(--primary);
+}
+
+html[data-appearance-style]:not([data-appearance-style="soft"]) :is(
+  .appearance-preset.active,
+  .appearance-material.active
+) {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft), var(--material-card-shadow);
+}
+
+html[data-appearance-style]:not([data-appearance-style="soft"]) .schedule-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--material-card-shadow), var(--shadow-soft);
+}
+
+html[data-appearance-style]:not([data-appearance-style="soft"]) .schedule-card.is-live {
+  border-color: rgba(22, 164, 107, .42);
+  box-shadow: inset 3px 0 0 rgba(22, 164, 107, .66), var(--material-card-shadow);
+}
+
+html[data-appearance-style="acrylic"] .window-control:not(.close):hover,
+html[data-appearance-style="glass"] .window-control:not(.close):hover {
+  background: rgba(255, 255, 255, .2);
+}
+
+html[data-appearance-style="paper"] :is(.button.primary, .brand-mark) {
+  background: var(--primary-strong);
+  box-shadow: none;
+}
+
+html[data-appearance-style="neon"] :is(.brand-mark, .button.primary) {
+  box-shadow: 0 0 0 1px rgba(var(--primary-rgb), .22), 0 0 22px rgba(var(--primary-rgb), .34);
+}
+
+html[data-appearance-style="neon"] .nav-list button.active {
+  background: linear-gradient(90deg, var(--primary-soft), color-mix(in srgb, var(--primary-soft) 34%, transparent));
+  box-shadow: inset 2px 0 0 var(--primary), 0 0 18px rgba(var(--primary-rgb), .12);
+}
+
+html[data-appearance-style="neon"] .schedule-card:hover,
+html[data-appearance-style="neon"] .settings-card:hover {
+  border-color: rgba(var(--primary-rgb), .62);
+  box-shadow: 0 0 0 1px rgba(var(--primary-rgb), .08), 0 14px 36px rgba(var(--primary-rgb), .2), 0 0 24px rgba(var(--primary-rgb), .1);
+}
+
+html[data-appearance-style="focus"] .sidebar {
+  border-right-color: var(--border-strong);
+  box-shadow: none;
+}
+
+html[data-appearance-style="focus"] .brand-mark {
+  background: var(--primary);
+  border-radius: 10px;
+  box-shadow: none;
+}
+
+html[data-appearance-style="focus"] .nav-list button.active {
+  background: transparent;
+  border-radius: 0 9px 9px 0;
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+
+html[data-appearance-style="focus"] .button.primary {
+  background: var(--primary-strong);
+  border-color: var(--primary-strong);
+  box-shadow: none;
+}
+
+html[data-appearance-style="focus"] .segmented button.active {
+  box-shadow: none;
+}
+
+html[data-appearance-style="focus"] .schedule-card:hover {
+  box-shadow: none;
+}
+
+/* Windows 原生材质已经由 DWM 处理模糊。WebView 再叠加 backdrop-filter 时，
+   拖动透明窗口会反复重建合成层，表现为闪烁；这里保留底色、边框和阴影。 */
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="acrylic"],
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="mica"],
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="glass"] {
+  --material-card-filter: none;
+  --material-sidebar-filter: none;
+  --material-control-filter: none;
+}
+
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="acrylic"] body,
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="mica"] body,
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="glass"] body {
+  background-attachment: scroll;
+}
+
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="acrylic"] .modal-backdrop,
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="mica"] .modal-backdrop,
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="glass"] .modal-backdrop,
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="acrylic"] :is(.appearance-material-preview.acrylic, .appearance-material-preview.glass) i,
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="mica"] :is(.appearance-material-preview.acrylic, .appearance-material-preview.glass) i,
+html[data-appearance-shell="tauri"][data-appearance-platform="windows"][data-appearance-style="glass"] :is(.appearance-material-preview.acrylic, .appearance-material-preview.glass) i {
+  backdrop-filter: none;
+}
+
+/* Linux 没有稳定的窗口透明合成，材质保留视觉层次但使用不透明底色。 */
+html[data-appearance-platform="linux"][data-appearance-style="acrylic"] body {
+  background:
+    radial-gradient(circle at 86% 4%, rgba(var(--primary-rgb), .2), transparent 25rem),
+    radial-gradient(circle at 8% 92%, rgba(var(--primary-rgb), .18), transparent 29rem),
+    linear-gradient(145deg, var(--bg), var(--surface-soft));
+}
+
+html[data-appearance-platform="linux"][data-appearance-style="mica"] body {
+  background:
+    repeating-linear-gradient(135deg, rgba(255, 255, 255, .1) 0 1px, transparent 1px 5px),
+    radial-gradient(circle at 88% 6%, rgba(var(--primary-rgb), .1), transparent 28rem),
+    var(--bg);
+}
+
+html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
+  background:
+    radial-gradient(circle at 82% 2%, rgba(var(--primary-rgb), .28), transparent 24rem),
+    radial-gradient(circle at 4% 96%, color-mix(in srgb, var(--primary) 24%, transparent), transparent 27rem),
+    linear-gradient(145deg, var(--bg), var(--surface-soft));
+}
+
+@media (max-width: 620px) {
+  html[data-appearance-style]:not([data-appearance-style="soft"]) .sidebar {
+    border-top-color: var(--material-card-border);
+  }
+}
+
+/* Concentrate the desktop materials around navigation and window controls. */
+@media (min-width: 621px) and (forced-colors: none) {
+  html[data-appearance-style="acrylic"] .app-shell.is-desktop {
+    --desktop-frame-base: color-mix(in srgb, var(--surface) 74%, var(--surface-strong));
+    --desktop-material-tint: 57%;
+    --desktop-frame-texture:
+      radial-gradient(ellipse at 12% 0%, rgba(var(--primary-rgb), .22), transparent 68%),
+      radial-gradient(ellipse at 100% 88%, rgba(var(--primary-rgb), .10), transparent 55%);
+  }
+
+  html[data-appearance-style="mica"] .app-shell.is-desktop {
+    --desktop-frame-base: color-mix(in srgb, var(--bg) 76%, var(--surface-strong));
+    --desktop-material-tint: 76%;
+    --desktop-frame-texture:
+      repeating-linear-gradient(135deg, rgba(var(--primary-rgb), .045) 0 1px, transparent 1px 5px),
+      linear-gradient(165deg, rgba(var(--primary-rgb), .12), transparent 62%);
+  }
+
+  html[data-appearance-style="glass"] .app-shell.is-desktop {
+    --desktop-frame-base: color-mix(in srgb, var(--bg) 60%, var(--surface-strong));
+    --desktop-material-tint: 44%;
+    --desktop-frame-texture:
+      radial-gradient(ellipse at 0% 0%, color-mix(in srgb, var(--surface) 25%, transparent), transparent 59%),
+      linear-gradient(150deg, rgba(var(--primary-rgb), .17), transparent 74%);
+  }
+
+  html:is([data-appearance-style="acrylic"], [data-appearance-style="mica"], [data-appearance-style="glass"]) .app-shell.is-desktop {
+    --desktop-frame-surface: var(--desktop-frame-base);
+    padding-top: var(--window-chrome-height);
+    /* 标题栏和侧栏共用一层材质，正文圆角后面也是同一层底色。 */
+    background: var(--desktop-frame-texture), var(--desktop-frame-surface);
+
+    .sidebar {
+      background: transparent;
+      border-right-color: transparent;
+      backdrop-filter: none;
+    }
+
+    .window-control:not(.close):hover {
+      background: color-mix(in srgb, var(--desktop-frame-base) 84%, var(--primary));
+    }
+
+    .main-content {
+      --material-card-bg: var(--surface);
+      --material-card-border: var(--border);
+      --material-card-shadow: var(--shadow-soft);
+      --material-card-filter: none;
+      --material-control-bg: var(--surface-soft);
+      --material-control-filter: none;
+      /* 正文独立滚动，内容在进入透明标题栏之前就被裁掉。 */
+      min-height: 0;
+      height: calc(100vh - var(--window-chrome-height));
+      padding-top: 0;
+      overflow-y: auto;
+      scrollbar-width: none;
+      border-start-start-radius: 12px;
+      background: var(--bg);
+    }
+
+    :is(.schedule-page, .creators-page, .settings-page) {
+      /* 底色继续贴住窗口顶部，只给吸顶栏内部内容留出上边距。 */
+      --sticky-header-lift: var(--window-chrome-offset);
+    }
+
+    .settings-sticky::before {
+      background: color-mix(in srgb, var(--bg) 88%, var(--desktop-frame-base));
+    }
+  }
+
+  /* 清掉 WebView 的底色，让左栏和标题栏透出窗口背后的原生材质。 */
+  html[data-appearance-native-material="acrylic"] {
+    color-scheme: normal;
+    background: transparent;
+
+    body { background: transparent; }
+    :is(.boot-screen, .login-shell) { background: var(--bg); }
+
+    .app-shell.is-desktop {
+      --desktop-frame-surface: color-mix(in srgb, var(--desktop-frame-base) var(--desktop-material-tint), transparent);
+    }
+  }
+
+  html[data-appearance-native-material="acrylic"][data-appearance-tone="dark"] .app-shell.is-desktop {
+    color-scheme: dark;
+  }
+
+  html[data-appearance-native-material="acrylic"][data-appearance-tone="light"] .app-shell.is-desktop {
+    color-scheme: light;
+  }
+}
+
+@media (forced-colors: active) {
+  html[data-appearance-style] body,
+  html[data-appearance-style] .sidebar,
+  html[data-appearance-style] :is(.settings-card, .schedule-card, .day-navigator) {
+    background: Canvas;
+    backdrop-filter: none;
+  }
+}
+
+@media (max-width: 620px) {
+  .appearance-subhead { flex-direction: column; gap: 7px; }
+  .appearance-material-grid { grid-template-columns: 1fr; }
 }

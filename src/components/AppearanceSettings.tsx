@@ -2,10 +2,12 @@ import { AlertTriangle, Check, Palette, RotateCcw } from "lucide-react";
 import type { CSSProperties } from "react";
 import {
   APPEARANCE_PRESETS,
+  APPEARANCE_STYLES,
   DEFAULT_APPEARANCE,
   inspectAppearanceContrast,
   resolveAppearancePalette,
   type AppearanceSettings,
+  type AppearanceStyleId,
 } from "../lib/appearance";
 
 interface AppearanceSettingsPanelProps {
@@ -21,6 +23,10 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
     onChange({ ...value, preset });
   }
 
+  function selectStyle(style: AppearanceStyleId) {
+    onChange({ ...value, style });
+  }
+
   function updateCustom(key: "primary" | "background", color: string) {
     onChange({
       ...value,
@@ -32,9 +38,53 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
   return (
     <section className="settings-card span-2 appearance-card">
       <header>
-        <h2>界面配色</h2>
+        <h2>外观与配色</h2>
         <span className="setting-scope local">仅当前设备</span>
       </header>
+
+      <div className="appearance-subhead">
+        <div>
+          <strong>材质风格</strong>
+          <span>Windows 上三档共用系统亚克力模糊。磨砂玻璃透光最多，亚克力居中，云母底色最浓。效果取决于系统透明效果设置。</span>
+        </div>
+        <span className="appearance-native-note">自动适配系统材质</span>
+      </div>
+
+      <div className="appearance-material-grid" role="group" aria-label="界面材质风格">
+        {APPEARANCE_STYLES.map((style) => {
+          const active = value.style === style.id;
+          return (
+            <button
+              type="button"
+              aria-pressed={active}
+              key={style.id}
+              className={`appearance-material ${active ? "active" : ""}`}
+              onClick={() => selectStyle(style.id)}
+            >
+              <span className={`appearance-material-preview ${style.id}`} aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+              <span className="appearance-material-copy">
+                <span>
+                  <strong>{style.name}</strong>
+                  {style.native ? <em>系统</em> : null}
+                </span>
+                <small>{style.description}</small>
+              </span>
+              {active ? <Check className="appearance-selected" size={15} /> : null}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="appearance-subhead appearance-color-heading">
+        <div>
+          <strong>配色方案</strong>
+          <span>配色与材质独立组合；同一材质可以搭配不同主色和背景色。</span>
+        </div>
+      </div>
 
       <div className="appearance-presets" aria-label="常用配色">
         {APPEARANCE_PRESETS.map((preset) => {

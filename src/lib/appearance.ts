@@ -8,6 +8,15 @@ export type AppearancePresetId =
   | "graphite"
   | "custom";
 
+export type AppearanceStyleId =
+  | "soft"
+  | "acrylic"
+  | "mica"
+  | "glass"
+  | "paper"
+  | "neon"
+  | "focus";
+
 export interface AppearancePalette {
   bg: string;
   surface: string;
@@ -30,6 +39,7 @@ export interface CustomAppearance {
 
 export interface AppearanceSettings {
   preset: AppearancePresetId;
+  style: AppearanceStyleId;
   custom: CustomAppearance;
   showScheduleSourceBadge: boolean;
   showScheduleRoomOwnerBadge: boolean;
@@ -42,6 +52,13 @@ export interface AppearancePreset {
   palette: AppearancePalette;
 }
 
+export interface AppearanceStyle {
+  id: AppearanceStyleId;
+  name: string;
+  description: string;
+  native: boolean;
+}
+
 const STORAGE_KEY = "oshical.appearance";
 
 const LIGHT_TEXT = "#241820";
@@ -50,6 +67,51 @@ const LIGHT_FAINT = "#a3909a";
 const DARK_TEXT = "#f8f4f7";
 const DARK_MUTED = "#c9bdc4";
 const DARK_FAINT = "#aa9ea6";
+
+export const APPEARANCE_STYLES: AppearanceStyle[] = [
+  {
+    id: "soft",
+    name: "柔光",
+    description: "干净均衡，适合日常使用",
+    native: false,
+  },
+  {
+    id: "acrylic",
+    name: "亚克力",
+    description: "半透明磨砂与柔和透光",
+    native: true,
+  },
+  {
+    id: "mica",
+    name: "云母",
+    description: "细腻底色，贴近 Windows 11",
+    native: true,
+  },
+  {
+    id: "glass",
+    name: "磨砂玻璃",
+    description: "高透光与清晰层次",
+    native: true,
+  },
+  {
+    id: "paper",
+    name: "纸感",
+    description: "温暖哑光，降低视觉噪声",
+    native: false,
+  },
+  {
+    id: "neon",
+    name: "霓虹",
+    description: "高对比光晕与直播氛围",
+    native: false,
+  },
+  {
+    id: "focus",
+    name: "极简",
+    description: "去除装饰，优先信息密度",
+    native: false,
+  },
+];
 
 export const APPEARANCE_PRESETS: AppearancePreset[] = [
   {
@@ -189,6 +251,7 @@ export const APPEARANCE_PRESETS: AppearancePreset[] = [
 
 export const DEFAULT_APPEARANCE: AppearanceSettings = {
   preset: "sakura",
+  style: "soft",
   showScheduleSourceBadge: true,
   showScheduleRoomOwnerBadge: true,
   custom: {
@@ -201,6 +264,10 @@ const PRESET_IDS = new Set<AppearancePresetId>([
   ...APPEARANCE_PRESETS.map((preset) => preset.id),
   "custom",
 ]);
+
+const STYLE_IDS = new Set<AppearanceStyleId>(
+  APPEARANCE_STYLES.map((style) => style.id),
+);
 
 function normalizeHex(value: string, fallback: string): string {
   const match = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value.trim());
@@ -353,8 +420,13 @@ export function normalizeAppearanceSettings(
   const preset = typeof presetValue === "string" && PRESET_IDS.has(presetValue as AppearancePresetId)
     ? presetValue as AppearancePresetId
     : DEFAULT_APPEARANCE.preset;
+  const styleValue = value?.style;
+  const style = typeof styleValue === "string" && STYLE_IDS.has(styleValue as AppearanceStyleId)
+    ? styleValue as AppearanceStyleId
+    : DEFAULT_APPEARANCE.style;
   return {
     preset,
+    style,
     showScheduleSourceBadge: typeof value?.showScheduleSourceBadge === "boolean"
       ? value.showScheduleSourceBadge
       : DEFAULT_APPEARANCE.showScheduleSourceBadge,
@@ -454,6 +526,81 @@ export function applyAppearance(settings: AppearanceSettings): void {
     root.style.setProperty(name, value);
   }
   root.dataset.appearance = normalized.preset;
+  root.dataset.appearanceStyle = normalized.style;
+  root.dataset.appearancePlatform = detectAppearancePlatform();
+  root.dataset.appearanceShell = "__TAURI_INTERNALS__" in window ? "tauri" : "web";
   root.dataset.appearanceTone = contrast.backgroundIsDark ? "dark" : "light";
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", palette.bg);
+  applyNativeWindowMaterial(normalized.style, root);
+}
+
+let lastNativeMaterialStyle: AppearanceStyleId | "windows-acrylic" | null = null;
+let nativeMaterialRequest = 0;
+
+function detectAppearancePlatform(): "windows" | "macos" | "linux" {
+  if (typeof navigator === "undefined") {
+    return "linux";
+  }
+  if (/Windows/i.test(navigator.userAgent)) {
+    return "windows";
+  }
+  if (/Macintosh|Mac OS X/i.test(navigator.userAgent)) {
+    return "macos";
+  }
+  return "linux";
+}
+
+function applyNativeWindowMaterial(style: AppearanceStyleId, root: HTMLElement): void {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    return;
+  }
+  const platform = detectAppearancePlatform();
+  if (platform === "linux") {
+    return;
+  }
+  const useStableWindowsAcrylic = platform === "windows"
+    && (style === "acrylic" || style === "mica" || style === "glass");
+  // Windows 三档共用同一原生效果，切换档位时只更新 CSS，不重新设置窗口材质。
+  const material = useStableWindowsAcrylic ? "windows-acrylic" : style;
+  if (lastNativeMaterialStyle === material) {
+    return;
+  }
+  lastNativeMaterialStyle = material;
+  delete root.dataset.appearanceNativeMaterial;
+  const request = ++nativeMaterialRequest;
+  void import("@tauri-apps/api/window")
+    .then(async ({ Effect, EffectState, getCurrentWindow }) => {
+      if (request !== nativeMaterialRequest) {
+        return;
+      }
+      const currentWindow = getCurrentWindow();
+      const effect = useStableWindowsAcrylic
+        ? Effect.Acrylic
+        : style === "mica"
+          ? Effect.Mica
+          : style === "glass"
+            ? Effect.Blur
+            : null;
+      if (!effect) {
+        await currentWindow.clearEffects();
+        return;
+      }
+      // Windows 的 Mica/Blur 在透明 WebView 拖动时会闪；统一使用稳定的 Acrylic 合成，
+      // 云母与玻璃的差异由 CSS 底色和透明度表达。UnderWindowBackground 和 state 仅在 macOS 生效。
+      await currentWindow.setEffects(platform === "windows"
+        ? { effects: [effect] }
+        : {
+            effects: [effect, Effect.UnderWindowBackground],
+            state: EffectState.FollowsWindowActiveState,
+          });
+      // Tauri 确认接收了调用，最终是否显示模糊仍由 Windows 决定。
+      if (useStableWindowsAcrylic && request === nativeMaterialRequest) {
+        root.dataset.appearanceNativeMaterial = "acrylic";
+      }
+    })
+    .catch(() => {
+      if (request === nativeMaterialRequest) {
+        lastNativeMaterialStyle = null;
+      }
+    });
 }
