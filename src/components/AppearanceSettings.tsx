@@ -4,6 +4,7 @@ import {
   APPEARANCE_PRESETS,
   APPEARANCE_STYLES,
   DEFAULT_APPEARANCE,
+  MAX_MATERIAL_TRANSPARENCY,
   inspectAppearanceContrast,
   resolveAppearancePalette,
   type AppearanceSettings,
@@ -18,6 +19,8 @@ interface AppearanceSettingsPanelProps {
 export default function AppearanceSettingsPanel({ value, onChange }: AppearanceSettingsPanelProps) {
   const palette = resolveAppearancePalette(value);
   const contrast = inspectAppearanceContrast(value);
+  const activeStyle = APPEARANCE_STYLES.find((style) => style.id === value.style);
+  const supportsTransparency = activeStyle?.translucent ?? false;
 
   function selectPreset(preset: AppearanceSettings["preset"]) {
     onChange({ ...value, preset });
@@ -25,6 +28,10 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
 
   function selectStyle(style: AppearanceStyleId) {
     onChange({ ...value, style });
+  }
+
+  function updateTransparency(transparency: number) {
+    onChange({ ...value, transparency });
   }
 
   function updateCustom(key: "primary" | "background", color: string) {
@@ -40,12 +47,13 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
       <header>
         <h2>外观与配色</h2>
         <span className="setting-scope local">仅当前设备</span>
+        <span>先选择材质风格，再搭配常用配色或自定义颜色；修改后立即生效。</span>
       </header>
 
       <div className="appearance-subhead">
         <div>
           <strong>材质风格</strong>
-          <span>Windows 上三档共用系统亚克力模糊。磨砂玻璃透光最多，亚克力居中，云母底色最浓。效果取决于系统透明效果设置。</span>
+          <span>亚克力、云母和磨砂玻璃会优先使用系统材质，不支持时自动切换为等效视觉效果。</span>
         </div>
         <span className="appearance-native-note">自动适配系统材质</span>
       </div>
@@ -78,6 +86,33 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
           );
         })}
       </div>
+
+      {supportsTransparency ? (
+        <div className="appearance-transparency">
+          <div className="appearance-transparency-head">
+            <div>
+              <strong>材质透明度</strong>
+              <span>调低更实、更易读；调高能透出更多桌面背景，建议保持在 20%–60%。</span>
+            </div>
+            <output htmlFor="appearance-transparency">{value.transparency}%</output>
+          </div>
+          <input
+            id="appearance-transparency"
+            type="range"
+            min={0}
+            max={MAX_MATERIAL_TRANSPARENCY}
+            step={1}
+            value={value.transparency}
+            onChange={(event) => updateTransparency(Number(event.target.value))}
+            style={{ "--transparency-progress": `${(value.transparency / MAX_MATERIAL_TRANSPARENCY) * 100}%` } as CSSProperties}
+            aria-label="材质透明度"
+          />
+          <div className="appearance-transparency-scale" aria-hidden="true">
+            <span>实色</span>
+            <span>通透</span>
+          </div>
+        </div>
+      ) : null}
 
       <div className="appearance-subhead appearance-color-heading">
         <div>
@@ -136,6 +171,7 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
           <Palette size={17} />
           <div>
             <strong>自定义配色</strong>
+            <span>主色用于按钮、导航和强调元素；背景色用于页面底色与光晕。</span>
           </div>
         </div>
         <div className="appearance-color-grid">
@@ -169,6 +205,7 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
             onClick={() => onChange({
               ...value,
               preset: DEFAULT_APPEARANCE.preset,
+              transparency: DEFAULT_APPEARANCE.transparency,
               custom: { ...DEFAULT_APPEARANCE.custom },
             })}
           >

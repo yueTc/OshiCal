@@ -29,6 +29,11 @@
   --radius-lg: 20px;
   --radius: 14px;
   --radius-sm: 10px;
+  --material-card-opacity: 76%;
+  --material-sidebar-opacity: 68%;
+  --material-control-opacity: 64%;
+  --material-page-opacity: 78%;
+  --material-chrome-opacity: 72%;
   --z-menu: 30;
   --z-modal: 50;
   --z-toast: 60;
@@ -249,14 +254,28 @@ h3 {
   user-select: none;
 }
 
+.app-shell.is-resizing-sidebar .sidebar,
+.app-shell.is-resizing-sidebar .main-content {
+  transition: none;
+}
+
 .brand {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
   padding: 4px 8px 22px;
 }
 
 .brand > div:last-child { min-width: 0; flex: 1; }
+
+.brand-copy {
+  max-width: 180px;
+  overflow: hidden;
+  opacity: 1;
+  white-space: nowrap;
+  transition: max-width 180ms ease, opacity 120ms ease;
+}
 
 .brand strong {
   display: block;
@@ -292,6 +311,11 @@ h3 {
   );
   border-radius: 14px;
   box-shadow: 0 9px 22px rgba(var(--primary-rgb), 0.32);
+  transition: width 180ms ease, height 180ms ease, border-radius 180ms ease, box-shadow 180ms ease;
+}
+
+.brand-mark svg {
+  transition: width 180ms ease, height 180ms ease;
 }
 
 .brand-mark.large {
@@ -306,6 +330,7 @@ h3 {
 }
 
 .nav-list button {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 11px;
@@ -330,7 +355,17 @@ h3 {
   font-weight: 700;
 }
 
-.nav-list button span {
+.nav-label {
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  opacity: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: max-width 180ms ease, opacity 120ms ease;
+}
+
+.nav-list button .nav-count {
   margin-left: auto;
   min-width: 24px;
   padding: 3px 7px;
@@ -339,13 +374,14 @@ h3 {
   background: var(--surface);
   font-size: 11px;
   text-align: center;
+  transition: top 180ms ease, right 180ms ease, padding 180ms ease, font-size 180ms ease;
 }
 
 .sidebar-creators {
   flex: 1 1 auto;
   min-height: 0;
-  margin-top: 12px;
-  padding: 10px 3px 4px 0;
+  margin-top: 26px;
+  padding: 18px 3px 4px 0;
   border-top: 1px solid var(--border);
   overflow-x: hidden;
   overflow-y: auto;
@@ -359,6 +395,17 @@ h3 {
   height: 0;
 }
 
+.sidebar-creators > p {
+  max-height: 32px;
+  overflow: hidden;
+  padding: 0 9px 9px;
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  opacity: 1;
+  transition: max-height 180ms ease, padding 180ms ease, opacity 120ms ease;
+}
 
 .mini-creator {
   display: flex;
@@ -378,11 +425,14 @@ h3 {
 
 .mini-creator-name {
   min-width: 0;
+  max-width: 180px;
   overflow: hidden;
   color: var(--muted);
   font-size: 13px;
+  opacity: 1;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: max-width 180ms ease, opacity 120ms ease;
 }
 
 .mini-creator-spinner {
@@ -417,7 +467,16 @@ h3 {
 
 .connection-chip div {
   min-width: 0;
+  max-width: 220px;
   flex: 1;
+  overflow: hidden;
+  opacity: 1;
+  transition: max-width 180ms ease, opacity 120ms ease;
+}
+
+.sidebar-empty {
+  display: block;
+  padding: 4px 9px;
 }
 
 .connection-chip strong,
@@ -438,11 +497,95 @@ h3 {
   white-space: nowrap;
 }
 
+.app-shell.is-sidebar-compact .sidebar {
+  padding-inline: 10px;
+}
+
+.app-shell.is-sidebar-compact .brand {
+  justify-content: center;
+  gap: 0;
+  padding-inline: 0;
+}
+
+.app-shell.is-sidebar-compact .brand-copy,
+.app-shell.is-sidebar-compact .nav-label,
+.app-shell.is-sidebar-compact .mini-creator-name {
+  max-width: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.app-shell.is-sidebar-compact .brand .brand-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  box-shadow: 0 6px 15px rgba(var(--primary-rgb), 0.24);
+}
+
+.app-shell.is-sidebar-compact .brand .brand-mark svg {
+  width: 22px;
+  height: 22px;
+}
+
+.app-shell.is-sidebar-compact .nav-list button {
+  justify-content: center;
+  gap: 0;
+  padding-inline: 0;
+}
+
+.app-shell.is-sidebar-compact .nav-list button .nav-count {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-width: 16px;
+  padding: 1px 4px;
+  font-size: 8px;
+  line-height: 14px;
+}
+
+.app-shell.is-sidebar-compact .sidebar-creators {
+  margin-top: 16px;
+  padding-top: 14px;
+  padding-inline: 0;
+}
+
+.app-shell.is-sidebar-compact .sidebar-creators > p {
+  max-height: 0;
+  padding: 0;
+  opacity: 0;
+}
+
+.app-shell.is-sidebar-compact .mini-creator {
+  justify-content: center;
+  gap: 0;
+  padding-inline: 0;
+}
+
+.app-shell.is-sidebar-compact .mini-creator-spinner,
+.app-shell.is-sidebar-compact .sidebar-empty {
+  display: none;
+}
+
+.app-shell.is-sidebar-compact .connection-chip {
+  justify-content: center;
+  gap: 0;
+  padding-inline: 0;
+}
+
+.app-shell.is-sidebar-compact .connection-chip div,
+.app-shell.is-sidebar-compact .connection-chip > svg:last-child {
+  max-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 .main-content {
   min-width: 0;
   min-height: 100vh;
   margin-left: var(--sidebar-width);
   padding: calc(30px + var(--window-chrome-offset)) 32px 40px;
+  transition: margin-left 180ms cubic-bezier(0.2, 0.75, 0.25, 1);
 }
 
 .page {
@@ -2693,6 +2836,113 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .custom-entry-swatch i:nth-child(2) { right: auto; left: 27px; background: #2f7fd3; }
 .custom-entry-swatch i:nth-child(3) { right: auto; left: 43px; background: #1f9f79; }
 
+
+.appearance-transparency {
+  display: grid;
+  gap: 9px;
+  margin: -4px 0 18px;
+  padding: 12px 14px;
+  background: color-mix(in srgb, var(--surface-soft) 82%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 13px;
+}
+
+.appearance-transparency-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.appearance-transparency-head > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.appearance-transparency-head strong {
+  color: var(--text);
+  font-size: 11px;
+}
+
+.appearance-transparency-head span {
+  color: var(--muted);
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+.appearance-transparency output {
+  flex: 0 0 auto;
+  min-width: 44px;
+  padding: 3px 8px;
+  color: var(--primary-strong);
+  background: var(--primary-soft);
+  border-radius: 999px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 750;
+  text-align: center;
+}
+
+.appearance-transparency input[type="range"] {
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.appearance-transparency input[type="range"]::-webkit-slider-runnable-track {
+  height: 5px;
+  background:
+    linear-gradient(90deg,
+      var(--primary) 0 var(--transparency-progress),
+      color-mix(in srgb, var(--border-strong) 72%, transparent) var(--transparency-progress) 100%);
+  border-radius: 999px;
+}
+
+.appearance-transparency input[type="range"]::-webkit-slider-thumb {
+  width: 16px;
+  height: 16px;
+  margin-top: -5.5px;
+  appearance: none;
+  background: var(--surface);
+  border: 2px solid var(--primary);
+  border-radius: 50%;
+  box-shadow: 0 2px 7px rgba(var(--shadow-rgb), .18);
+}
+
+.appearance-transparency input[type="range"]::-moz-range-track {
+  height: 5px;
+  background: color-mix(in srgb, var(--border-strong) 72%, transparent);
+  border-radius: 999px;
+}
+
+.appearance-transparency input[type="range"]::-moz-range-progress {
+  height: 5px;
+  background: var(--primary);
+  border-radius: 999px;
+}
+
+.appearance-transparency input[type="range"]::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  background: var(--surface);
+  border: 2px solid var(--primary);
+  border-radius: 50%;
+  box-shadow: 0 2px 7px rgba(var(--shadow-rgb), .18);
+}
+
+.appearance-transparency-scale {
+  display: flex;
+  justify-content: space-between;
+  margin-top: -5px;
+  color: var(--faint);
+  font-size: 8.5px;
+}
+
 .appearance-custom {
   display: none;
   gap: 12px;
@@ -3676,35 +3926,35 @@ html[data-appearance-style] {
 }
 
 html[data-appearance-style="acrylic"] {
-  --material-card-bg: linear-gradient(145deg, color-mix(in srgb, var(--surface) 78%, transparent), color-mix(in srgb, var(--surface-soft) 62%, transparent));
+  --material-card-bg: linear-gradient(145deg, color-mix(in srgb, var(--surface) var(--material-card-opacity), transparent), color-mix(in srgb, var(--surface-soft) var(--material-card-opacity), transparent));
   --material-card-border: color-mix(in srgb, var(--border) 54%, rgba(255, 255, 255, .66));
   --material-card-shadow: inset 0 1px 0 rgba(255, 255, 255, .5), 0 12px 34px rgba(var(--shadow-rgb), .12);
   --material-card-filter: blur(24px) saturate(155%);
-  --material-sidebar-bg: color-mix(in srgb, var(--surface) 66%, transparent);
+  --material-sidebar-bg: color-mix(in srgb, var(--surface) var(--material-sidebar-opacity), transparent);
   --material-sidebar-filter: blur(32px) saturate(165%);
-  --material-control-bg: color-mix(in srgb, var(--surface) 62%, transparent);
+  --material-control-bg: color-mix(in srgb, var(--surface) var(--material-control-opacity), transparent);
   --material-control-filter: blur(18px) saturate(145%);
 }
 
 html[data-appearance-style="mica"] {
-  --material-card-bg: color-mix(in srgb, var(--surface) 88%, transparent);
+  --material-card-bg: color-mix(in srgb, var(--surface) var(--material-card-opacity), transparent);
   --material-card-border: color-mix(in srgb, var(--border) 86%, rgba(255, 255, 255, .38));
   --material-card-shadow: inset 0 1px 0 rgba(255, 255, 255, .34), 0 7px 22px rgba(var(--shadow-rgb), .06);
   --material-card-filter: blur(10px) saturate(112%);
-  --material-sidebar-bg: color-mix(in srgb, var(--surface) 84%, transparent);
+  --material-sidebar-bg: color-mix(in srgb, var(--surface) var(--material-sidebar-opacity), transparent);
   --material-sidebar-filter: blur(14px) saturate(112%);
-  --material-control-bg: color-mix(in srgb, var(--surface) 82%, transparent);
+  --material-control-bg: color-mix(in srgb, var(--surface) var(--material-control-opacity), transparent);
   --material-control-filter: blur(9px) saturate(108%);
 }
 
 html[data-appearance-style="glass"] {
-  --material-card-bg: linear-gradient(145deg, color-mix(in srgb, var(--surface) 58%, transparent), color-mix(in srgb, var(--surface-soft) 42%, transparent));
+  --material-card-bg: linear-gradient(145deg, color-mix(in srgb, var(--surface) var(--material-card-opacity), transparent), color-mix(in srgb, var(--surface-soft) var(--material-card-opacity), transparent));
   --material-card-border: color-mix(in srgb, var(--border) 38%, rgba(255, 255, 255, .78));
   --material-card-shadow: inset 0 1px 0 rgba(255, 255, 255, .66), 0 14px 38px rgba(var(--shadow-rgb), .13);
   --material-card-filter: blur(30px) saturate(175%);
-  --material-sidebar-bg: color-mix(in srgb, var(--surface) 52%, transparent);
+  --material-sidebar-bg: color-mix(in srgb, var(--surface) var(--material-sidebar-opacity), transparent);
   --material-sidebar-filter: blur(38px) saturate(180%);
-  --material-control-bg: color-mix(in srgb, var(--surface) 48%, transparent);
+  --material-control-bg: color-mix(in srgb, var(--surface) var(--material-control-opacity), transparent);
   --material-control-filter: blur(24px) saturate(165%);
 }
 
@@ -3720,13 +3970,13 @@ html[data-appearance-style="paper"] {
 }
 
 html[data-appearance-style="neon"] {
-  --material-card-bg: linear-gradient(145deg, color-mix(in srgb, var(--surface) 86%, transparent), color-mix(in srgb, var(--primary-soft) 24%, transparent));
+  --material-card-bg: linear-gradient(145deg, color-mix(in srgb, var(--surface) var(--material-card-opacity), transparent), color-mix(in srgb, var(--primary-soft) var(--material-card-opacity), transparent));
   --material-card-border: color-mix(in srgb, var(--primary) 38%, var(--border));
   --material-card-shadow: 0 0 0 1px rgba(var(--primary-rgb), .06), 0 12px 32px rgba(var(--primary-rgb), .14), inset 0 1px 0 rgba(255, 255, 255, .3);
   --material-card-filter: blur(14px) saturate(135%);
-  --material-sidebar-bg: color-mix(in srgb, var(--surface) 82%, transparent);
+  --material-sidebar-bg: color-mix(in srgb, var(--surface) var(--material-sidebar-opacity), transparent);
   --material-sidebar-filter: blur(20px) saturate(130%);
-  --material-control-bg: color-mix(in srgb, var(--surface) 72%, transparent);
+  --material-control-bg: color-mix(in srgb, var(--surface) var(--material-control-opacity), transparent);
   --material-control-filter: blur(14px) saturate(130%);
 }
 
@@ -3968,7 +4218,7 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
 @media (min-width: 621px) and (forced-colors: none) {
   html[data-appearance-style="acrylic"] .app-shell.is-desktop {
     --desktop-frame-base: color-mix(in srgb, var(--surface) 74%, var(--surface-strong));
-    --desktop-material-tint: 57%;
+    --desktop-material-tint: var(--material-chrome-opacity);
     --desktop-frame-texture:
       radial-gradient(ellipse at 12% 0%, rgba(var(--primary-rgb), .22), transparent 68%),
       radial-gradient(ellipse at 100% 88%, rgba(var(--primary-rgb), .10), transparent 55%);
@@ -3976,7 +4226,7 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
 
   html[data-appearance-style="mica"] .app-shell.is-desktop {
     --desktop-frame-base: color-mix(in srgb, var(--bg) 76%, var(--surface-strong));
-    --desktop-material-tint: 76%;
+    --desktop-material-tint: var(--material-chrome-opacity);
     --desktop-frame-texture:
       repeating-linear-gradient(135deg, rgba(var(--primary-rgb), .045) 0 1px, transparent 1px 5px),
       linear-gradient(165deg, rgba(var(--primary-rgb), .12), transparent 62%);
@@ -3984,7 +4234,7 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
 
   html[data-appearance-style="glass"] .app-shell.is-desktop {
     --desktop-frame-base: color-mix(in srgb, var(--bg) 60%, var(--surface-strong));
-    --desktop-material-tint: 44%;
+    --desktop-material-tint: var(--material-chrome-opacity);
     --desktop-frame-texture:
       radial-gradient(ellipse at 0% 0%, color-mix(in srgb, var(--surface) 25%, transparent), transparent 59%),
       linear-gradient(150deg, rgba(var(--primary-rgb), .17), transparent 74%);
@@ -4007,11 +4257,11 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
     }
 
     .main-content {
-      --material-card-bg: var(--surface);
+      --material-card-bg: color-mix(in srgb, var(--surface) var(--material-card-opacity), transparent);
       --material-card-border: var(--border);
       --material-card-shadow: var(--shadow-soft);
       --material-card-filter: none;
-      --material-control-bg: var(--surface-soft);
+      --material-control-bg: color-mix(in srgb, var(--surface-soft) var(--material-control-opacity), transparent);
       --material-control-filter: none;
       /* 正文独立滚动，内容在进入透明标题栏之前就被裁掉。 */
       min-height: 0;

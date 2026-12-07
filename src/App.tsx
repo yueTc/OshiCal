@@ -115,7 +115,8 @@ const WEB_DEVICE_PREFERENCES_KEY = "oshical.devicePreferences";
 const SERVER_ONBOARDING_KEY_PREFIX = "oshical.serverOnboarding";
 const SERVER_ONBOARDING_DEVICE_FALLBACK = "anonymous";
 const DEFAULT_SIDEBAR_WIDTH = 244;
-const MIN_SIDEBAR_WIDTH = 210;
+const MIN_SIDEBAR_WIDTH = 84;
+const COMPACT_SIDEBAR_WIDTH = 168;
 const MAX_SIDEBAR_WIDTH = 420;
 
 function compareStreamers(left: Streamer, right: Streamer): number {
@@ -2810,10 +2811,11 @@ export default function App() {
         : connection === "local"
           ? "本地模式"
           : "服务器离线";
+  const sidebarCompact = sidebarWidth <= COMPACT_SIDEBAR_WIDTH;
 
   return (
     <div
-      className={`app-shell ${isTauri ? "is-desktop" : ""} ${sidebarResizing ? "is-resizing-sidebar" : ""}`}
+      className={`app-shell ${isTauri ? "is-desktop" : ""} ${sidebarResizing ? "is-resizing-sidebar" : ""} ${sidebarCompact ? "is-sidebar-compact" : ""}`}
       style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
     >
       {desktopWindow ? (
@@ -2839,12 +2841,22 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark"><BrandMark size={27} /></div>
-          <div><strong>推历</strong><span title="OshiCal · 直播日程">OshiCal · 直播日程</span></div>
+          <div className="brand-copy"><strong>推历</strong><span title="OshiCal · 直播日程">OshiCal · 直播日程</span></div>
         </div>
         <nav className="nav-list">
-          <button className={page === "schedule" ? "active" : ""} onClick={() => void navigateToPage("schedule")}><CalendarRange size={19} />日程</button>
-          <button className={page === "creators" ? "active" : ""} onClick={() => void navigateToPage("creators")}><UsersRound size={19} />主播库<span>{visibleSubscriptions.length}</span></button>
-          <button className={page === "settings" ? "active" : ""} onClick={() => void navigateToPage("settings")}><SettingsIcon size={19} />设置</button>
+          <button type="button" className={page === "schedule" ? "active" : ""} aria-label={`日程，${visibleSubscriptions.length} 个主播`} title="日程" onClick={() => void navigateToPage("schedule")}>
+            <CalendarRange size={19} aria-hidden="true" />
+            <span className="nav-label">日程</span>
+            <span className="nav-count" aria-hidden="true">{visibleSubscriptions.length}</span>
+          </button>
+          <button type="button" className={page === "creators" ? "active" : ""} aria-label="主播库" title="主播库" onClick={() => void navigateToPage("creators")}>
+            <UsersRound size={19} aria-hidden="true" />
+            <span className="nav-label">主播库</span>
+          </button>
+          <button type="button" className={page === "settings" ? "active" : ""} aria-label="设置" title="设置" onClick={() => void navigateToPage("settings")}>
+            <SettingsIcon size={19} aria-hidden="true" />
+            <span className="nav-label">设置</span>
+          </button>
         </nav>
         <div className="sidebar-creators">
           {visibleSubscriptions.map((streamer) => {
@@ -2888,7 +2900,7 @@ export default function App() {
               </div>
             );
           })}
-          {!visibleSubscriptions.length ? <span className="muted">暂无订阅</span> : null}
+          {!visibleSubscriptions.length ? <span className="sidebar-empty muted">暂无订阅</span> : null}
         </div>
         <div className={`connection-chip ${connection}`}>
           {connection === "connected" || connection === "local" ? <Wifi size={15} /> : <WifiOff size={15} />}
