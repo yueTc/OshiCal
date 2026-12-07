@@ -92,7 +92,6 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
           <div className="appearance-transparency-head">
             <div>
               <strong>材质透明度</strong>
-              <span>调低更实、更易读；调高能透出更多桌面背景，建议保持在 20%–60%。</span>
             </div>
             <output htmlFor="appearance-transparency">{value.transparency}%</output>
           </div>

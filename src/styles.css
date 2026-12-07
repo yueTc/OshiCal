@@ -4215,6 +4215,20 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
     overflow: hidden;
   }
 
+  .app-shell.is-desktop .sidebar {
+    padding-top: calc(12px + var(--window-chrome-offset));
+  }
+
+  .app-shell.is-desktop .sidebar-creators {
+    margin-top: 12px;
+    padding-top: 8px;
+  }
+
+  .app-shell.is-desktop.is-sidebar-compact .sidebar-creators {
+    margin-top: 8px;
+    padding-top: 6px;
+  }
+
   .app-shell.is-desktop .window-chrome {
     background: linear-gradient(to right, transparent var(--sidebar-width), var(--surface-soft) var(--sidebar-width));
   }

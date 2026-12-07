@@ -333,6 +333,15 @@ export default function App() {
       : orderedSubscriptions.filter((streamer) => streamer.platform !== "youtube"),
     [orderedSubscriptions, settings.youtubeEnabled],
   );
+  const sidebarSubscriptions = useMemo(() => {
+    const live: Streamer[] = [];
+    const offline: Streamer[] = [];
+    for (const streamer of visibleSubscriptions) {
+      const group = streamer.isLive ? live : offline;
+      group.push(streamer);
+    }
+    return [...live, ...offline];
+  }, [visibleSubscriptions]);
   const hiddenStreamerIds = useMemo(
     () => settings.youtubeEnabled
       ? new Set<number>()
@@ -2896,7 +2905,7 @@ export default function App() {
           </button>
         </nav>
         <div className="sidebar-creators">
-          {visibleSubscriptions.map((streamer) => {
+          {sidebarSubscriptions.map((streamer) => {
             const menuOpen = creatorMenu?.streamer.id === streamer.id;
             const refreshing = sidebarRefreshingId === streamer.id;
             const platform = streamer.platform === "youtube" ? "youtube" : "bilibili";
@@ -2937,7 +2946,7 @@ export default function App() {
               </div>
             );
           })}
-          {!visibleSubscriptions.length ? <span className="sidebar-empty muted">暂无订阅</span> : null}
+          {!sidebarSubscriptions.length ? <span className="sidebar-empty muted">暂无订阅</span> : null}
         </div>
         <div className={`connection-chip ${connection}`}>
           {connection === "connected" || connection === "local" ? <Wifi size={15} /> : <WifiOff size={15} />}
