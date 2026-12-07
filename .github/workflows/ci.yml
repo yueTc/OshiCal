@@ -125,6 +125,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "OSHICAL_UI_RUNTIME=$runtime" >> $env:GITHUB_ENV
 
+      - name: Desktop sticky header browser regression
+        if: success()
+        run: node scripts/desktop-sticky-ui.mjs
+
       - name: Live online chart browser interactions
         if: success()
         run: node scripts/live-online-ui.mjs

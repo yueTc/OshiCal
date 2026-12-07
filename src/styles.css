@@ -1750,16 +1750,10 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .result-sign { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 标题与操作条固定在窗口顶部，滚动内容时始终可见。 */
-/* --sticky-header-lift 是吸附时标题与窗口上沿之间的缝隙：桌面端右上角有
-   最小化/最大化/关闭按钮（占顶部 32px），留 36px 避开。margin-top 抵消
-   padding-top，未滚动时排版与原来完全一致；lift 必须小于 main-content 的
-   上内边距，否则未滚动时元素顶边已经越界，会被误判成已吸附。 */
+/* 网页端用负外边距抵消标题的上内边距，吸附时底色可以先贴住窗口上沿。 */
 .creators-page,
 .settings-page,
 .schedule-page { --sticky-header-lift: 10px; }
-.app-shell.is-desktop .creators-page,
-.app-shell.is-desktop .settings-page,
-.app-shell.is-desktop .schedule-page { --sticky-header-lift: var(--window-chrome-height); }
 .sticky-page-header {
   position: sticky;
   top: 0;
@@ -4212,19 +4206,23 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
   }
 }
 
-/* Concentrate the desktop materials around navigation and window controls. */
-@media (min-width: 621px) and (forced-colors: none) {
-  /* 所有桌面外观共用同一个正文滚动容器。材质切换只改变绘制，不切换
-     body / main-content 的滚动归属，否则设置页会跳到顶部或保留失效的 scrollTop。 */
+@media (min-width: 621px) {
+  /* 正文滚动区从标题栏下沿开始，卡片滚到顶部时在此裁切。所有材质共用这一布局。 */
   .app-shell.is-desktop {
     height: 100vh;
     min-height: 0;
+    padding-top: var(--window-chrome-height);
     overflow: hidden;
   }
 
+  .app-shell.is-desktop .window-chrome {
+    background: linear-gradient(to right, transparent var(--sidebar-width), var(--surface-soft) var(--sidebar-width));
+  }
+
   .app-shell.is-desktop .main-content {
-    height: 100vh;
+    height: calc(100vh - var(--window-chrome-height));
     min-height: 0;
+    padding-top: 0;
     overflow-y: auto;
     overscroll-behavior-y: contain;
     scrollbar-width: none;
@@ -4235,6 +4233,18 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
     height: 0;
   }
 
+  .app-shell.is-desktop .sticky-page-header {
+    margin-top: 0;
+    padding-top: var(--window-chrome-offset);
+  }
+
+  .app-shell.is-desktop .main-content > .error-banner {
+    margin-top: var(--window-chrome-offset);
+  }
+}
+
+/* Concentrate the desktop materials around navigation and window controls. */
+@media (min-width: 621px) and (forced-colors: none) {
   html[data-appearance-style="acrylic"] .app-shell.is-desktop {
     --desktop-frame-base: color-mix(in srgb, var(--surface) 74%, var(--surface-strong));
     --desktop-material-tint: var(--material-chrome-opacity);
@@ -4261,9 +4271,10 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
 
   html:is([data-appearance-style="acrylic"], [data-appearance-style="mica"], [data-appearance-style="glass"]) .app-shell.is-desktop {
     --desktop-frame-surface: var(--desktop-frame-base);
-    padding-top: var(--window-chrome-height);
     /* 标题栏和侧栏共用一层材质，正文圆角后面也是同一层底色。 */
     background: var(--desktop-frame-texture), var(--desktop-frame-surface);
+
+    .window-chrome { background: none; }
 
     .sidebar {
       background: transparent;
@@ -4282,16 +4293,8 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
       --material-card-filter: none;
       --material-control-bg: color-mix(in srgb, var(--surface-soft) var(--material-control-opacity), transparent);
       --material-control-filter: none;
-      /* 透明材质使用更短的正文高度；滚动能力由上方统一的 .main-content 规则提供。 */
-      height: calc(100vh - var(--window-chrome-height));
-      padding-top: 0;
       border-start-start-radius: 12px;
       background: var(--bg);
-    }
-
-    :is(.schedule-page, .creators-page, .settings-page) {
-      /* 底色继续贴住窗口顶部，只给吸顶栏内部内容留出上边距。 */
-      --sticky-header-lift: var(--window-chrome-offset);
     }
 
     .settings-sticky::before {
