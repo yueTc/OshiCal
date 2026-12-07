@@ -110,12 +110,12 @@ import type {
 
 type Page = "schedule" | "creators" | "settings";
 
-const SIDEBAR_WIDTH_KEY = "oshical.sidebarWidth";
+const SIDEBAR_WIDTH_KEY = "oshical.sidebarWidth.v2";
 const WEB_DEVICE_PREFERENCES_KEY = "oshical.devicePreferences";
 const SERVER_ONBOARDING_KEY_PREFIX = "oshical.serverOnboarding";
 const SERVER_ONBOARDING_DEVICE_FALLBACK = "anonymous";
 const DEFAULT_SIDEBAR_WIDTH = 244;
-const MIN_SIDEBAR_WIDTH = 84;
+const MIN_SIDEBAR_WIDTH = 60;
 const COMPACT_SIDEBAR_WIDTH = 168;
 const MAX_SIDEBAR_WIDTH = 420;
 
@@ -319,6 +319,10 @@ export default function App() {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshClearTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const sidebarResizeOrigin = useRef<{ startX: number; startWidth: number } | null>(null);
+  const sidebarResizeFrame = useRef<number | null>(null);
+  const pendingSidebarWidth = useRef(sidebarWidth);
+  const appShellRef = useRef<HTMLDivElement>(null);
+  const sidebarResizerRef = useRef<HTMLDivElement>(null);
   const orderedSubscriptions = useMemo(
     () => [...subscriptions].sort(compareStreamers),
     [subscriptions],
@@ -435,6 +439,12 @@ export default function App() {
       // Resizing remains available even when storage is unavailable.
     }
   }, [sidebarWidth]);
+
+  useEffect(() => () => {
+    if (sidebarResizeFrame.current !== null) {
+      cancelAnimationFrame(sidebarResizeFrame.current);
+    }
+  }, []);
 
   useEffect(() => {
     if (!creatorMenu) {
@@ -2707,11 +2717,20 @@ export default function App() {
     }
   }
 
+  function applySidebarWidthPreview(width: number) {
+    const shell = appShellRef.current;
+    if (!shell) return;
+    shell.style.setProperty("--sidebar-width", `${width}px`);
+    shell.classList.toggle("is-sidebar-compact", width <= COMPACT_SIDEBAR_WIDTH);
+    sidebarResizerRef.current?.setAttribute("aria-valuenow", String(Math.round(width)));
+  }
+
   function beginSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0) {
       return;
     }
     sidebarResizeOrigin.current = { startX: event.clientX, startWidth: sidebarWidth };
+    pendingSidebarWidth.current = sidebarWidth;
     event.currentTarget.setPointerCapture(event.pointerId);
     setSidebarResizing(true);
   }
@@ -2721,12 +2740,29 @@ export default function App() {
     if (!origin) {
       return;
     }
-    const next = origin.startWidth + event.clientX - origin.startX;
-    setSidebarWidth(Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, next)));
+    const next = Math.round(origin.startWidth + event.clientX - origin.startX);
+    pendingSidebarWidth.current = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, next));
+    if (sidebarResizeFrame.current !== null) {
+      return;
+    }
+    sidebarResizeFrame.current = requestAnimationFrame(() => {
+      sidebarResizeFrame.current = null;
+      applySidebarWidthPreview(pendingSidebarWidth.current);
+    });
   }
 
   function endSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!sidebarResizeOrigin.current) {
+      return;
+    }
+    if (sidebarResizeFrame.current !== null) {
+      cancelAnimationFrame(sidebarResizeFrame.current);
+      sidebarResizeFrame.current = null;
+    }
+    const finalWidth = pendingSidebarWidth.current;
+    applySidebarWidthPreview(finalWidth);
     sidebarResizeOrigin.current = null;
+    setSidebarWidth(finalWidth);
     setSidebarResizing(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
@@ -2815,6 +2851,7 @@ export default function App() {
 
   return (
     <div
+      ref={appShellRef}
       className={`app-shell ${isTauri ? "is-desktop" : ""} ${sidebarResizing ? "is-resizing-sidebar" : ""} ${sidebarCompact ? "is-sidebar-compact" : ""}`}
       style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
     >
@@ -2908,13 +2945,14 @@ export default function App() {
           {!isTauri || settings.dataMode === "server" ? <Cloud size={14} /> : <HardDrive size={14} />}
         </div>
         <div
+          ref={sidebarResizerRef}
           className="sidebar-resizer"
           role="separator"
           aria-label="调整左侧栏宽度"
           aria-orientation="vertical"
           aria-valuemin={MIN_SIDEBAR_WIDTH}
           aria-valuemax={MAX_SIDEBAR_WIDTH}
-          aria-valuenow={sidebarWidth}
+          aria-valuenow={Math.round(sidebarWidth)}
           tabIndex={0}
           title="拖拽调整左侧栏宽度，双击恢复默认"
           onPointerDown={beginSidebarResize}
