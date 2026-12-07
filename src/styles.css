@@ -4299,8 +4299,13 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
     }
   }
 
-  /* 清掉 WebView 的底色，让左栏和标题栏透出窗口背后的原生材质。 */
-  html[data-appearance-native-material="acrylic"] {
+  /* 只对真正需要透明合成的材质清掉 WebView 底色。Windows 始终保留同一层
+     Acrylic 合成以避免切换闪烁，不能让柔光/纸感/极简也继承透明 body。 */
+  html[data-appearance-native-material="acrylic"]:is(
+    [data-appearance-style="acrylic"],
+    [data-appearance-style="mica"],
+    [data-appearance-style="glass"]
+  ) {
     color-scheme: normal;
     background: transparent;
 
