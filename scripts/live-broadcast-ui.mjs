@@ -292,7 +292,7 @@ try {
   await page.screenshot({ path: join(out, "creator-revenue-ranking.png"), fullPage: true });
   await revenueRanking.locator(".modal-footer").getByRole("button", { name: "返回收入详情", exact: true }).click();
   await revenueDetail.waitFor();
-  await revenueDetail.locator(".modal-footer").getByRole("button", { name: "关闭", exact: true }).click();
+  await revenueDetail.getByRole("button", { name: "关闭", exact: true }).click();
   await revenueDetail.waitFor({ state: "hidden" });
   await more.click();
   await moreMenu.waitFor();
