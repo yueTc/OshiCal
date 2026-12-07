@@ -287,7 +287,7 @@ try {
   const rankingText = await revenueTable.innerText();
   assert.match(rankingText, new RegExp(streamer.name));
   assert.match(rankingText, /当前/);
-  const rangeSummary = await revenueRanking.getByLabel("当前收入统计区间", { exact: true }).innerText();
+  const rangeSummary = await revenueRanking.getByRole("complementary", { name: "时间调整", exact: true }).innerText();
   for (const label of ["单日", "周", "月", "年"]) assert.match(rangeSummary, new RegExp(label));
   await page.screenshot({ path: join(out, "creator-revenue-ranking.png"), fullPage: true });
   await revenueRanking.locator(".modal-footer").getByRole("button", { name: "返回收入详情", exact: true }).click();
