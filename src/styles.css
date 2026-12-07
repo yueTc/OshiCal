@@ -4216,6 +4216,27 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
 
 /* Concentrate the desktop materials around navigation and window controls. */
 @media (min-width: 621px) and (forced-colors: none) {
+  /* 所有桌面外观共用同一个正文滚动容器。材质切换只改变绘制，不切换
+     body / main-content 的滚动归属，否则设置页会跳到顶部或保留失效的 scrollTop。 */
+  .app-shell.is-desktop {
+    height: 100vh;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .app-shell.is-desktop .main-content {
+    height: 100vh;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    scrollbar-width: none;
+  }
+
+  .app-shell.is-desktop .main-content::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+  }
+
   html[data-appearance-style="acrylic"] .app-shell.is-desktop {
     --desktop-frame-base: color-mix(in srgb, var(--surface) 74%, var(--surface-strong));
     --desktop-material-tint: var(--material-chrome-opacity);
@@ -4263,12 +4284,9 @@ html[data-appearance-platform="linux"][data-appearance-style="glass"] body {
       --material-card-filter: none;
       --material-control-bg: color-mix(in srgb, var(--surface-soft) var(--material-control-opacity), transparent);
       --material-control-filter: none;
-      /* 正文独立滚动，内容在进入透明标题栏之前就被裁掉。 */
-      min-height: 0;
+      /* 透明材质使用更短的正文高度；滚动能力由上方统一的 .main-content 规则提供。 */
       height: calc(100vh - var(--window-chrome-height));
       padding-top: 0;
-      overflow-y: auto;
-      scrollbar-width: none;
       border-start-start-radius: 12px;
       background: var(--bg);
     }

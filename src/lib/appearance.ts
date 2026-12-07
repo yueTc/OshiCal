@@ -532,6 +532,12 @@ export function applyAppearance(settings: AppearanceSettings): void {
   const normalized = normalizeAppearanceSettings(settings);
   const palette = resolveAppearancePalette(normalized);
   const root = document.documentElement;
+  const previousStyle = root.dataset.appearanceStyle;
+  const appearanceStyleChanged = previousStyle !== undefined && previousStyle !== normalized.style;
+  const mainContent = appearanceStyleChanged
+    ? document.querySelector<HTMLElement>(".main-content")
+    : null;
+  const preservedScrollTop = mainContent?.scrollTop ?? 0;
   const primaryRgb = rgbChannels(palette.primary);
   const shadowRgb = rgbChannels(mix(palette.primary, "#241820", 0.36));
   const contrast = inspectAppearanceContrast(normalized);
@@ -579,6 +585,13 @@ export function applyAppearance(settings: AppearanceSettings): void {
   root.dataset.appearanceTone = contrast.backgroundIsDark ? "dark" : "light";
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", palette.bg);
   applyNativeWindowMaterial(normalized.style, root);
+  if (mainContent) {
+    window.requestAnimationFrame(() => {
+      if (mainContent.isConnected) {
+        mainContent.scrollTop = preservedScrollTop;
+      }
+    });
+  }
 }
 
 let lastNativeMaterialStyle: AppearanceStyleId | null = null;
