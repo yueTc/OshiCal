@@ -6,6 +6,7 @@ on:
       - main
       - master
       - codex/live-broadcast-card
+      - codex/desktop-sticky-header
       - youtube
   pull_request:
   workflow_dispatch:
