@@ -879,31 +879,26 @@ impl BilibiliClient {
             }
             for item in items {
                 if let Some(mut post) = parse_dynamic_item(&item) {
-                    if let Some(reserve) = post
-                        .reserve
-                        .as_mut()
-                        .filter(|reserve| reserve.is_live())
+                    if let Some(reserve) = post.reserve.as_mut().filter(|reserve| reserve.is_live())
                     {
                         if let Some(reserve_id) = reserve.reserve_id.clone() {
                             let cached_start_at = reserve_start_times.get(&reserve_id).cloned();
                             let fetched_start_at = match cached_start_at {
                                 Some(start_at) => start_at,
                                 None => {
-                                    let start_at = match self
-                                        .fetch_reserve_start_at(&reserve_id)
-                                        .await
-                                    {
-                                        Ok(start_at) => start_at,
-                                        Err(error) => {
-                                            tracing::debug!(
-                                                %error,
-                                                %reserve_id,
-                                                post_id = %post.id,
-                                                "B 站预约真实时间获取失败，回退到预约卡文案"
-                                            );
-                                            None
-                                        }
-                                    };
+                                    let start_at =
+                                        match self.fetch_reserve_start_at(&reserve_id).await {
+                                            Ok(start_at) => start_at,
+                                            Err(error) => {
+                                                tracing::debug!(
+                                                    %error,
+                                                    %reserve_id,
+                                                    post_id = %post.id,
+                                                    "B 站预约真实时间获取失败，回退到预约卡文案"
+                                                );
+                                                None
+                                            }
+                                        };
                                     reserve_start_times.insert(reserve_id, start_at);
                                     start_at
                                 }
@@ -938,7 +933,9 @@ impl BilibiliClient {
 
     async fn fetch_reserve_start_at(&self, reserve_id: &str) -> AppResult<Option<DateTime<Utc>>> {
         if reserve_id.is_empty()
-            || !reserve_id.chars().all(|character| character.is_ascii_digit())
+            || !reserve_id
+                .chars()
+                .all(|character| character.is_ascii_digit())
         {
             return Err(AppError::validation("预约 id 必须是数字"));
         }
@@ -1592,7 +1589,10 @@ mod tests {
             .expect("expected time")
             .with_timezone(&Utc);
         assert_eq!(reserve_start_at_from_value(&seconds), Some(expected));
-        assert_eq!(reserve_start_at_from_value(&seconds_as_string), Some(expected));
+        assert_eq!(
+            reserve_start_at_from_value(&seconds_as_string),
+            Some(expected)
+        );
         assert_eq!(reserve_start_at_from_value(&milliseconds), Some(expected));
         assert!(
             reserve_start_at_from_value(&json!({"data": {"live_plan_start_time": 0}})).is_none()

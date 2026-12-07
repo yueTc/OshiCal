@@ -3675,9 +3675,7 @@ fn reserve_context(post: &DynamicPost) -> String {
             let china = FixedOffset::east_opt(8 * 3600).expect("china offset");
             context.push_str(&format!(
                 "\n预约卡片实际开始时间：{}（北京时间）",
-                start_at
-                    .with_timezone(&china)
-                    .format("%Y-%m-%d %H:%M")
+                start_at.with_timezone(&china).format("%Y-%m-%d %H:%M")
             ));
         }
     }
@@ -3730,9 +3728,7 @@ fn reserve_summary(post: &DynamicPost) -> Option<String> {
         }
         summary.push_str(&format!(
             "预约实际开始时间：{}（北京时间）",
-            start_at
-                .with_timezone(&china)
-                .format("%Y-%m-%d %H:%M")
+            start_at.with_timezone(&china).format("%Y-%m-%d %H:%M")
         ));
     }
     (!summary.is_empty()).then_some(summary)
