@@ -855,6 +855,7 @@ impl BilibiliClient {
         let limit = limit.clamp(1, 40);
         let mut posts = Vec::new();
         let mut offset = String::new();
+        let mut reserve_start_times: BTreeMap<String, Option<DateTime<Utc>>> = BTreeMap::new();
         for _ in 0..2 {
             let mut params = BTreeMap::new();
             params.insert("host_mid".to_owned(), mid.to_owned());
@@ -877,7 +878,41 @@ impl BilibiliClient {
                 break;
             }
             for item in items {
-                if let Some(post) = parse_dynamic_item(&item) {
+                if let Some(mut post) = parse_dynamic_item(&item) {
+                    if let Some(reserve) = post
+                        .reserve
+                        .as_mut()
+                        .filter(|reserve| reserve.is_live())
+                    {
+                        if let Some(reserve_id) = reserve.reserve_id.clone() {
+                            let cached_start_at = reserve_start_times.get(&reserve_id).cloned();
+                            let fetched_start_at = match cached_start_at {
+                                Some(start_at) => start_at,
+                                None => {
+                                    let start_at = match self
+                                        .fetch_reserve_start_at(&reserve_id)
+                                        .await
+                                    {
+                                        Ok(start_at) => start_at,
+                                        Err(error) => {
+                                            tracing::debug!(
+                                                %error,
+                                                %reserve_id,
+                                                post_id = %post.id,
+                                                "B 站预约真实时间获取失败，回退到预约卡文案"
+                                            );
+                                            None
+                                        }
+                                    };
+                                    reserve_start_times.insert(reserve_id, start_at);
+                                    start_at
+                                }
+                            };
+                            if fetched_start_at.is_some() {
+                                reserve.actual_start_at = fetched_start_at;
+                            }
+                        }
+                    }
                     posts.push(post);
                     if posts.len() >= limit {
                         return Ok(posts);
@@ -899,6 +934,24 @@ impl BilibiliClient {
             }
         }
         Ok(posts)
+    }
+
+    async fn fetch_reserve_start_at(&self, reserve_id: &str) -> AppResult<Option<DateTime<Utc>>> {
+        if reserve_id.is_empty()
+            || !reserve_id.chars().all(|character| character.is_ascii_digit())
+        {
+            return Err(AppError::validation("预约 id 必须是数字"));
+        }
+        // This endpoint requires a signed-in viewer. Anonymous sessions only get
+        // -101, so skip the request and keep the card-text fallback instead.
+        if self.user_cookie.read().await.is_none() {
+            return Ok(None);
+        }
+        let url = format!(
+            "https://api.bilibili.com/x/new-reserve/up/reserve/info?from=1&id={reserve_id}"
+        );
+        let value = self.get_public(&url, "https://www.bilibili.com/").await?;
+        Ok(reserve_start_at_from_value(&value))
     }
 }
 
@@ -1191,6 +1244,25 @@ fn value_to_string(value: &Value) -> Option<String> {
     }
 }
 
+fn reserve_start_at_from_value(value: &Value) -> Option<DateTime<Utc>> {
+    let timestamp = value
+        .pointer("/data/live_plan_start_time")
+        .and_then(|value| match value {
+            Value::String(value) => value.parse::<i64>().ok(),
+            Value::Number(value) => value.as_i64(),
+            _ => None,
+        })
+        .filter(|timestamp| *timestamp > 0)?;
+    // The endpoint currently returns Unix seconds, but accepting milliseconds
+    // makes the parser tolerant of a future response-format change.
+    let timestamp = if timestamp >= 100_000_000_000 {
+        timestamp / 1000
+    } else {
+        timestamp
+    };
+    DateTime::<Utc>::from_timestamp(timestamp, 0)
+}
+
 fn parse_fan_count(value: &Value) -> AppResult<u64> {
     value
         .get("data")
@@ -1354,6 +1426,8 @@ fn parse_dynamic_item_with_depth(item: &Value, depth: usize) -> Option<DynamicPo
         room_id: reserve_jump_url.and_then(reserve_room_id_from_url),
         jump_url: reserve_jump_url.map(ToOwned::to_owned),
         stype: reserve.get("stype").and_then(Value::as_i64),
+        reserve_id: reserve.get("rid").and_then(value_to_string),
+        actual_start_at: None,
     });
 
     if depth < 4 {
@@ -1504,7 +1578,25 @@ mod tests {
             Some("https://live.bilibili.com/22625027")
         );
         assert_eq!(reserve.stype, Some(2));
+        assert_eq!(reserve.reserve_id.as_deref(), Some("99999"));
+        assert!(reserve.actual_start_at.is_none());
         assert!(reserve.is_live());
+    }
+
+    #[test]
+    fn reserve_start_time_accepts_seconds_strings_and_milliseconds() {
+        let seconds = json!({"data": {"live_plan_start_time": 1796702400}});
+        let seconds_as_string = json!({"data": {"live_plan_start_time": "1796702400"}});
+        let milliseconds = json!({"data": {"live_plan_start_time": 1796702400000_i64}});
+        let expected = DateTime::parse_from_rfc3339("2026-12-08T04:00:00+00:00")
+            .expect("expected time")
+            .with_timezone(&Utc);
+        assert_eq!(reserve_start_at_from_value(&seconds), Some(expected));
+        assert_eq!(reserve_start_at_from_value(&seconds_as_string), Some(expected));
+        assert_eq!(reserve_start_at_from_value(&milliseconds), Some(expected));
+        assert!(
+            reserve_start_at_from_value(&json!({"data": {"live_plan_start_time": 0}})).is_none()
+        );
     }
 
     #[test]

@@ -62,6 +62,16 @@ pub fn parse_reserve_schedule(
     if !reserve.is_live() {
         return None;
     }
+    // B 站卡片文案里的“今天/明天”是相对动态发布时间展示的，并不一定
+    // 等于预约的实际日期。优先使用预约接口返回的绝对时间。
+    if let Some(start_at) = reserve.actual_start_at {
+        return Some(ParsedSchedule {
+            title: reserve_title_without_bilibili_prefix(&reserve.title),
+            start_at,
+            end_at: None,
+            confidence: 1.0,
+        });
+    }
     let time_text = format!("{} {}", reserve.title, reserve.description);
     if !has_calendar_date(&time_text) {
         return None;
@@ -528,6 +538,8 @@ mod tests {
             room_id: None,
             jump_url: None,
             stype: Some(2),
+            reserve_id: None,
+            actual_start_at: None,
         };
         let value =
             parse_reserve_schedule(&reserve, published, later).expect("historical reservation");
@@ -557,6 +569,8 @@ mod tests {
             room_id: Some("4003487".to_owned()),
             jump_url: None,
             stype: Some(2),
+            reserve_id: None,
+            actual_start_at: None,
         };
         let value = parse_reserve_schedule(&reserve, published(), china_now()).expect("schedule");
         assert_eq!(value.title, "飓风商店夏促");
@@ -575,6 +589,25 @@ mod tests {
     }
 
     #[test]
+    fn actual_reserve_time_overrides_relative_card_text() {
+        let actual_start_at = DateTime::parse_from_rfc3339("2026-12-08T04:00:00+00:00")
+            .expect("actual start")
+            .with_timezone(&Utc);
+        let reserve = ReserveCard {
+            title: "直播预约：【突击】继续看小当家".to_owned(),
+            description: "明天 12:00 直播".to_owned(),
+            room_id: None,
+            jump_url: None,
+            stype: Some(2),
+            reserve_id: Some("5921287".to_owned()),
+            actual_start_at: Some(actual_start_at),
+        };
+        let value = parse_reserve_schedule(&reserve, published(), china_now()).expect("schedule");
+        assert_eq!(value.start_at, actual_start_at);
+        assert_eq!(value.title, "【突击】继续看小当家");
+        assert_eq!(value.confidence, 1.0);
+    }
+    #[test]
     fn rejects_video_reservation_even_with_a_valid_time() {
         let reserve = ReserveCard {
             title: "视频预约：雨爱".to_owned(),
@@ -582,6 +615,10 @@ mod tests {
             room_id: Some("5848306".to_owned()),
             jump_url: Some("https://www.bilibili.com/video/BV1dBxA6PEcw/".to_owned()),
             stype: Some(1),
+            reserve_id: None,
+            actual_start_at: DateTime::parse_from_rfc3339("2026-12-08T04:00:00+00:00")
+                .ok()
+                .map(|value| value.with_timezone(&Utc)),
         };
         assert!(parse_reserve_schedule(&reserve, published(), china_now()).is_none());
     }
@@ -594,6 +631,8 @@ mod tests {
             room_id: Some("4003487".to_owned()),
             jump_url: None,
             stype: Some(2),
+            reserve_id: None,
+            actual_start_at: None,
         };
         let value =
             parse_reserve_schedule(&dated, published(), china_now()).expect("dated reserve");
@@ -605,6 +644,8 @@ mod tests {
             room_id: Some("4003487".to_owned()),
             jump_url: None,
             stype: Some(2),
+            reserve_id: None,
+            actual_start_at: None,
         };
         assert!(parse_reserve_schedule(&weekday_only, published(), china_now()).is_none());
     }
@@ -617,6 +658,8 @@ mod tests {
             room_id: Some("5848335".to_owned()),
             jump_url: None,
             stype: Some(2),
+            reserve_id: None,
+            actual_start_at: None,
         };
         let value = parse_reserve_schedule(&reserve, published(), china_now()).expect("schedule");
         assert_eq!(value.title, "【突击】和塔菲一起玩闹鬼爪子");
@@ -752,6 +795,8 @@ mod tests {
             room_id: Some("30858592".to_owned()),
             jump_url: None,
             stype: Some(2),
+            reserve_id: None,
+            actual_start_at: None,
         };
         let past = parse_reserve_schedule(&reserve, publish, now).expect("historical reservation");
         assert_eq!(past.start_at.to_string(), "2026-11-07 10:00:00 UTC");

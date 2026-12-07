@@ -232,6 +232,12 @@ pub struct ReserveCard {
     /// B 站预约卡片类型：1 为视频预约，2 为直播预约。
     #[serde(default)]
     pub stype: Option<i64>,
+    /// B 站预约 id，用于查询卡片的真实直播计划时间。
+    #[serde(default)]
+    pub reserve_id: Option<String>,
+    /// 从 B 站预约接口取得的实际开播时间，Unix 秒会统一转换为 UTC。
+    #[serde(default)]
+    pub actual_start_at: Option<DateTime<Utc>>,
 }
 
 impl ReserveCard {
@@ -962,5 +968,7 @@ mod tests {
         .expect("reserve card");
         assert!(card.room_id.is_none());
         assert_eq!(card.live_room_id().as_deref(), Some("22625027"));
+        assert!(card.reserve_id.is_none());
+        assert!(card.actual_start_at.is_none());
     }
 }

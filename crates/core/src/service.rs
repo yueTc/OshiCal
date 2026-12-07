@@ -3671,6 +3671,15 @@ fn reserve_context(post: &DynamicPost) -> String {
         context.push_str(&reserve.title);
         context.push('\n');
         context.push_str(&reserve.description);
+        if let Some(start_at) = reserve.actual_start_at {
+            let china = FixedOffset::east_opt(8 * 3600).expect("china offset");
+            context.push_str(&format!(
+                "\n预约卡片实际开始时间：{}（北京时间）",
+                start_at
+                    .with_timezone(&china)
+                    .format("%Y-%m-%d %H:%M")
+            ));
+        }
     }
     context
 }
@@ -3703,17 +3712,29 @@ fn content_digest_of(text_hash: &str, reserve: Option<&str>, image_urls: &[Strin
     ))
 }
 
-/// 预约卡只把标题与简介送进模型；卡片 id 之类的元数据与分析无关。
+/// 预约卡把标题、简介和已取得的实际开播时间送进模型；预约 id 等元数据与分析无关。
 fn reserve_summary(post: &DynamicPost) -> Option<String> {
     let reserve = post.reserve.as_ref()?;
     let title = reserve.title.trim();
     let description = reserve.description.trim();
-    let summary = match (title.is_empty(), description.is_empty()) {
+    let mut summary = match (title.is_empty(), description.is_empty()) {
         (true, true) => String::new(),
         (false, true) => title.to_owned(),
         (true, false) => description.to_owned(),
         (false, false) => format!("{title}\n{description}"),
     };
+    if let Some(start_at) = reserve.actual_start_at {
+        let china = FixedOffset::east_opt(8 * 3600).expect("china offset");
+        if !summary.is_empty() {
+            summary.push('\n');
+        }
+        summary.push_str(&format!(
+            "预约实际开始时间：{}（北京时间）",
+            start_at
+                .with_timezone(&china)
+                .format("%Y-%m-%d %H:%M")
+        ));
+    }
     (!summary.is_empty()).then_some(summary)
 }
 
@@ -5626,6 +5647,8 @@ mod tests {
                 room_id: Some("555555".to_owned()),
                 jump_url: None,
                 stype: Some(2),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let reservation = parse_reserve_schedule(
@@ -6122,6 +6145,8 @@ mod tests {
                 room_id: Some("5850386".to_owned()),
                 jump_url: None,
                 stype: Some(2),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let reserve_schedule = ParsedSchedule {
@@ -6577,6 +6602,8 @@ mod tests {
             room_id: Some("22637261".to_owned()),
             jump_url: None,
             stype: Some(2),
+            reserve_id: None,
+            actual_start_at: None,
         };
         let card_start = parse_reserve_schedule(&reserve, published_at, published_at)
             .expect("reservation schedule")
@@ -7654,6 +7681,8 @@ mod tests {
                 room_id: Some("5848306".to_owned()),
                 jump_url: Some("https://www.bilibili.com/video/BV1dBxA6PEcw/".to_owned()),
                 stype: Some(1),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let stale_schedule = ParsedSchedule {
@@ -8061,6 +8090,8 @@ mod tests {
             room_id: None,
             jump_url: None,
             stype: Some(2),
+            reserve_id: None,
+            actual_start_at: None,
         };
         let post = DynamicPost {
             id: "sinuo-card-post".to_owned(),
@@ -8142,6 +8173,8 @@ mod tests {
                 room_id: Some("22637261".to_owned()),
                 jump_url: None,
                 stype: Some(2),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let card_start = parse_reserve_schedule(
@@ -8218,6 +8251,8 @@ mod tests {
                 room_id: Some("22637261".to_owned()),
                 jump_url: None,
                 stype: Some(2),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let card_start = parse_reserve_schedule(
@@ -8285,6 +8320,8 @@ mod tests {
                 room_id: Some("22637261".to_owned()),
                 jump_url: None,
                 stype: Some(2),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let card_start = parse_reserve_schedule(
@@ -8349,6 +8386,8 @@ mod tests {
                 room_id: Some("22637261".to_owned()),
                 jump_url: None,
                 stype: Some(2),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let card_start = parse_reserve_schedule(
@@ -8441,6 +8480,8 @@ mod tests {
                 room_id: Some("22637261".to_owned()),
                 jump_url: None,
                 stype: Some(2),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let reservation = parse_reserve_schedule(
@@ -8527,6 +8568,8 @@ mod tests {
                 room_id: Some("22637261".to_owned()),
                 jump_url: None,
                 stype: Some(2),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let reservation = parse_reserve_schedule(
@@ -8627,6 +8670,8 @@ mod tests {
                 room_id: Some("5848306".to_owned()),
                 jump_url: Some("https://www.bilibili.com/video/BV1dBxA6PEcw/".to_owned()),
                 stype: Some(1),
+                reserve_id: None,
+                actual_start_at: None,
             }),
         };
         let start_at = now + Duration::days(1) + Duration::hours(2);
