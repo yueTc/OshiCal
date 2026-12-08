@@ -35,6 +35,7 @@ const LIVE_SESSION_MERGE_MINUTES: i64 = live_broadcasts::LIVE_RECONNECT_MINUTES;
 pub(crate) struct LiveRevenueEvent {
     pub command: &'static str,
     pub captured_at: DateTime<Utc>,
+    pub occurred_at: Option<DateTime<Utc>>,
     pub name: String,
     pub uid: Option<String>,
     pub quantity: Option<i64>,
@@ -213,6 +214,37 @@ CREATE TABLE IF NOT EXISTS live_revenue_events (
 
 CREATE INDEX IF NOT EXISTS idx_live_revenue_events_session
 ON live_revenue_events(live_session_id, id);
+
+CREATE TABLE IF NOT EXISTS offline_revenue_events (
+    id INTEGER PRIMARY KEY,
+    streamer_id INTEGER NOT NULL REFERENCES streamers(id) ON DELETE CASCADE,
+    event_at_us INTEGER NOT NULL,
+    command TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    name TEXT NOT NULL,
+    uid TEXT,
+    quantity INTEGER,
+    raw_price TEXT,
+    raw_total_coin INTEGER,
+    coin_type TEXT,
+    gift_id INTEGER,
+    guard_level INTEGER,
+    accounted_cents INTEGER NOT NULL,
+    guard_start_time INTEGER,
+    platform_timestamp INTEGER,
+    payflow_id TEXT,
+    guard_source INTEGER,
+    guard_op_type INTEGER,
+    guard_unit TEXT,
+    guard_counted INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_offline_revenue_events_time
+ON offline_revenue_events(event_at_us, streamer_id) WHERE accounted_cents > 0;
+
+CREATE INDEX IF NOT EXISTS idx_offline_revenue_guard_streamer
+ON offline_revenue_events(streamer_id)
+WHERE command IN ('GUARD_BUY', 'USER_TOAST_MSG', 'USER_TOAST_MSG_V2');
 
 CREATE TABLE IF NOT EXISTS linked_accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -979,6 +1011,18 @@ impl SqliteStore {
             Some(row) => Ok(self.map_streamers(vec![row]).await?.pop()),
             None => Ok(None),
         }
+    }
+
+    pub(crate) async fn live_collection_settings(
+        &self,
+        streamer_id: i64,
+    ) -> AppResult<Option<(Option<String>, bool)>> {
+        Ok(
+            sqlx::query_as("SELECT room_id, live_stats_enabled FROM streamers WHERE id = ?")
+                .bind(streamer_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
 
     async fn map_streamers(&self, rows: Vec<StreamerRow>) -> AppResult<Vec<Streamer>> {
@@ -4046,6 +4090,7 @@ impl SqliteStore {
                 summary.last_updated_at = Some(updated_at);
             }
         }
+        Self::add_offline_revenue(&mut tx, &windows, &mut summaries, &indexes).await?;
         tx.commit().await?;
         for summary in &mut summaries {
             summary.day_cents = summary.day_cents.max(0);
@@ -4054,6 +4099,73 @@ impl SqliteStore {
             summary.year_cents = summary.year_cents.max(0);
         }
         Ok(summaries)
+    }
+
+    async fn add_offline_revenue(
+        connection: &mut SqliteConnection,
+        windows: &RevenueWindows,
+        summaries: &mut [LiveRevenueSummary],
+        indexes: &HashMap<i64, usize>,
+    ) -> AppResult<()> {
+        // The receipt matcher uses its session column as a partition key. Offline
+        // receipts share a partition per streamer, including across midnight.
+        const OFFLINE_TOTALS: &str = concat!(
+            "WITH amounts AS (
+                 SELECT streamer_id, event_at_us, accounted_cents, captured_at, id, command
+                 FROM offline_revenue_events
+                 WHERE accounted_cents > 0 AND event_at_us >= ?10 AND event_at_us < ?11
+                   AND streamer_id IN (SELECT value FROM json_each(?1))
+             ), live_revenue_events AS (
+                 SELECT streamer_id AS live_session_id, * FROM offline_revenue_events
+                 WHERE command IN ('GUARD_BUY', 'USER_TOAST_MSG', 'USER_TOAST_MSG_V2')
+                   AND streamer_id IN (SELECT streamer_id FROM amounts WHERE command = 'GUARD_BUY')
+             ), adjustments AS (
+                 SELECT id, adjustment_cents FROM (",
+            include_str!("store/guard-reconciliation.sql"),
+            ") WHERE adjustment_cents <> 0
+             )
+             SELECT streamer_id,
+                    SUM(CASE WHEN event_at_us >= ?2 AND event_at_us < ?3 THEN cents ELSE 0 END),
+                    SUM(CASE WHEN event_at_us >= ?4 AND event_at_us < ?5 THEN cents ELSE 0 END),
+                    SUM(CASE WHEN event_at_us >= ?6 AND event_at_us < ?7 THEN cents ELSE 0 END),
+                    SUM(CASE WHEN event_at_us >= ?8 AND event_at_us < ?9 THEN cents ELSE 0 END),
+                    MAX(captured_at)
+             FROM (SELECT e.*, e.accounted_cents + COALESCE(a.adjustment_cents, 0) AS cents
+                   FROM amounts e LEFT JOIN adjustments a ON a.id = e.id)
+             WHERE (event_at_us >= ?2 AND event_at_us < ?3)
+                OR (event_at_us >= ?4 AND event_at_us < ?5)
+                OR (event_at_us >= ?6 AND event_at_us < ?7)
+                OR (event_at_us >= ?8 AND event_at_us < ?9)
+             GROUP BY streamer_id"
+        );
+        let (from, to) = windows.join_bounds();
+        let mut query = sqlx::query_as::<_, (i64, i64, i64, i64, i64, String)>(OFFLINE_TOTALS)
+            .bind(json!(indexes.keys().copied().collect::<Vec<_>>()).to_string());
+        for window in [&windows.day, &windows.week, &windows.month, &windows.year] {
+            query = query
+                .bind(window.from.timestamp_micros())
+                .bind(window.to.timestamp_micros());
+        }
+        let rows = query
+            .bind(from.timestamp_micros())
+            .bind(to.timestamp_micros())
+            .fetch_all(connection)
+            .await?;
+        for (streamer_id, day, week, month, year, updated_at) in rows {
+            let summary = &mut summaries[indexes[&streamer_id]];
+            for (total, cents) in [
+                (&mut summary.day_cents, day),
+                (&mut summary.week_cents, week),
+                (&mut summary.month_cents, month),
+                (&mut summary.year_cents, year),
+            ] {
+                *total = total
+                    .checked_add(cents)
+                    .ok_or_else(|| AppError::validation("收入汇总金额溢出"))?;
+            }
+            summary.last_updated_at = summary.last_updated_at.max(Some(parse_ts(&updated_at)?));
+        }
+        Ok(())
     }
 
     pub async fn find_live_session_for_schedule(
@@ -4309,19 +4421,53 @@ impl SqliteStore {
         session_id: i64,
         events: &[LiveRevenueEvent],
     ) -> AppResult<()> {
-        // 50 rows keep the 19 bind parameters per row below SQLite's classic 999 limit.
-        for chunk in events.chunks(50) {
-            let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                "INSERT INTO live_revenue_events
-                 (live_session_id, command, captured_at, name, uid, quantity, raw_price,
-                  raw_total_coin, coin_type, gift_id, guard_level, accounted_cents,
-                  guard_start_time, platform_timestamp, payflow_id, guard_source,
-                  guard_op_type, guard_unit, guard_counted) ",
+        Self::insert_revenue_events(conn, session_id, false, events).await
+    }
+
+    pub(crate) async fn save_offline_revenue(
+        &self,
+        streamer_id: i64,
+        events: &[LiveRevenueEvent],
+    ) -> AppResult<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::insert_revenue_events(&mut tx, streamer_id, true, events).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_revenue_events(
+        conn: &mut SqliteConnection,
+        owner_id: i64,
+        offline: bool,
+        events: &[LiveRevenueEvent],
+    ) -> AppResult<()> {
+        // At most 20 parameters per row, below SQLite's classic 999 limit.
+        for chunk in events.chunks(49) {
+            let mut query = QueryBuilder::<sqlx::Sqlite>::new(if offline {
+                "INSERT INTO offline_revenue_events (streamer_id, event_at_us, "
+            } else {
+                "INSERT INTO live_revenue_events (live_session_id, "
+            });
+            query.push(
+                "command, captured_at, name, uid, quantity, raw_price, raw_total_coin,
+                 coin_type, gift_id, guard_level, accounted_cents, guard_start_time,
+                 platform_timestamp, payflow_id, guard_source, guard_op_type, guard_unit, guard_counted) ",
             );
             query.push_values(chunk, |mut row, event| {
                 let guard = event.guard_details.as_ref();
-                row.push_bind(session_id)
-                    .push_bind(event.command)
+                row.push_bind(owner_id);
+                if offline {
+                    row.push_bind(
+                        event
+                            .occurred_at
+                            .unwrap_or(event.captured_at)
+                            .timestamp_micros(),
+                    );
+                }
+                row.push_bind(event.command)
                     .push_bind(event.captured_at.to_rfc3339())
                     .push_bind(event.name.as_str())
                     .push_bind(event.uid.as_deref())
@@ -6675,6 +6821,7 @@ mod tests {
                 events.push(LiveRevenueEvent {
                     command,
                     captured_at: start,
+                    occurred_at: None,
                     name: "舰长".to_owned(),
                     uid: Some(order.to_string()),
                     quantity: Some(1),

@@ -243,7 +243,7 @@ function formatRevenueWindowHint(period: RevenuePeriod, windows: RevenueWindows)
 
 function formatRevenueUpdatedAt(value: string | null): string {
   if (!value) {
-    return "暂无直播收入数据";
+    return "暂无收入数据";
   }
   const updatedAt = new Date(value);
   if (Number.isNaN(updatedAt.getTime())) {
@@ -486,7 +486,7 @@ export default function CreatorsView({
   const fanRefreshSeq = useRef(0);
   const fanTargetIdRef = useRef<number | null>(null);
   const fanRefreshingRef = useRef(false);
-  const [revenueTarget, setRevenueTarget] = useState<Streamer | null>(null);
+  const [revenueTarget, setRevenueTarget] = useState<Pick<Streamer, "id" | "name" | "avatarUrl"> | null>(null);
   const [revenueView, setRevenueView] = useState<"detail" | "ranking">("detail");
   const [revenueTimePanelOpen, setRevenueTimePanelOpen] = useState(true);
   const [revenuePeriod, setRevenuePeriod] = useState<RevenuePeriod>("day");
@@ -501,6 +501,7 @@ export default function CreatorsView({
   const revenueLoadSeq = useRef(0);
   const revenueTargetIdRef = useRef<number | null>(null);
   const revenueTimeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const revenueRankingButtonRef = useRef<HTMLButtonElement | null>(null);
   const [reorderBusy, setReorderBusy] = useState(false);
   const reorderBusyRef = useRef(false);
   const [draggingId, setDraggingId] = useState<number | null>(null);
@@ -1572,7 +1573,7 @@ export default function CreatorsView({
   }
 
   async function loadRevenueSummaries(
-    streamer: Streamer,
+    streamer: Pick<Streamer, "id">,
     windows: RevenueWindows = chinaRevenueWindows(new Date(), revenueRangeSelection),
   ) {
     const targetVersion = revenueRequestSeq.current;
@@ -1651,6 +1652,17 @@ export default function CreatorsView({
   function closeRevenueTimePanel() {
     setRevenueTimePanelOpen(false);
     window.requestAnimationFrame(() => revenueTimeTriggerRef.current?.focus());
+  }
+
+  function showRankedStreamerRevenue(summary: LiveRevenueSummary) {
+    revenueTargetIdRef.current = summary.streamerId;
+    setRevenueTarget({
+      id: summary.streamerId,
+      name: summary.streamerName,
+      avatarUrl: summary.avatarUrl,
+    });
+    setRevenueView("detail");
+    window.requestAnimationFrame(() => revenueRankingButtonRef.current?.focus());
   }
 
   function closeRevenueStats() {
@@ -2276,6 +2288,7 @@ export default function CreatorsView({
             </button>
           ) : (
             <button
+              ref={revenueRankingButtonRef}
               className="button primary"
               onClick={() => setRevenueView("ranking")}
               disabled={revenueLoading || revenueError !== null || revenueSummaries.length === 0}
@@ -2333,11 +2346,16 @@ export default function CreatorsView({
                                   </span>
                                 </td>
                                 <td>
-                                  <div className="revenue-ranking-streamer">
+                                  <button
+                                    type="button"
+                                    className="revenue-ranking-streamer"
+                                    aria-label={`查看 ${summary.streamerName} 的收入详情`}
+                                    onClick={() => showRankedStreamerRevenue(summary)}
+                                  >
                                     <Avatar url={summary.avatarUrl} name={summary.streamerName} size="sm" />
                                     <strong>{summary.streamerName}</strong>
                                     {current ? <em>当前</em> : null}
-                                  </div>
+                                  </button>
                                 </td>
                                 {REVENUE_PERIODS.map((period) => (
                                   <td
@@ -2483,7 +2501,7 @@ export default function CreatorsView({
               <>
                 <div className="revenue-basis-note">
                   <CircleDollarSign size={15} />
-                  <span>每场直播收入按开播时间整笔归入所选区间；金额来自已采集的 B 站礼物流水估算。</span>
+                  <span>直播场次收入按开播时间汇总，未开播时收到的流水按事件时间汇总。金额根据已采集的 B 站流水估算。</span>
                 </div>
                 {revenueError ? (
                   <ErrorBanner

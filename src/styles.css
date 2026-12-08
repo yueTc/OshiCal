@@ -2200,8 +2200,21 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
   font-variant-numeric: tabular-nums;
 }
 .revenue-rank.is-top { color: #8a5a0b; background: #fff1d5; }
-.revenue-ranking-streamer { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.revenue-ranking-streamer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+}
 .revenue-ranking-streamer strong { min-width: 0; overflow: hidden; color: var(--text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.revenue-ranking-streamer:hover strong,
+.revenue-ranking-streamer:focus-visible strong { color: var(--primary-strong); }
 .revenue-ranking-streamer em { padding: 2px 5px; color: var(--primary-strong); background: var(--primary-soft); border-radius: 999px; font-size: 9px; font-style: normal; }
 
 

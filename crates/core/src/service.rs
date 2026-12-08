@@ -633,6 +633,8 @@ impl AppService {
         id: i64,
         update: &UpdateSubscription,
     ) -> AppResult<Streamer> {
+        let lock = self.live_check_lock(id).await;
+        let _guard = lock.lock().await;
         let updated = self.store.update_subscription(id, update).await?;
         if update.live_stats_enabled == Some(false) {
             let now = Utc::now();
@@ -653,6 +655,8 @@ impl AppService {
     }
 
     pub async fn delete_subscription(&self, id: i64) -> AppResult<()> {
+        let lock = self.live_check_lock(id).await;
+        let _guard = lock.lock().await;
         let stopped_at = Utc::now();
         self.live_stats.stop(id, stopped_at).await;
         self.youtube_stats.stop(id, stopped_at).await;
@@ -1252,7 +1256,14 @@ impl AppService {
             }
             let streamer_lock = self.live_check_lock(streamer.id).await;
             let _streamer_guard = streamer_lock.lock().await;
-            let stats_enabled = live_stats_enabled && streamer.live_stats_enabled;
+            let Some((room_id, streamer_stats_enabled)) =
+                self.store.live_collection_settings(streamer.id).await?
+            else {
+                self.live_stats.stop(streamer.id, Utc::now()).await;
+                self.youtube_stats.stop(streamer.id, Utc::now()).await;
+                continue;
+            };
+            let stats_enabled = live_stats_enabled && streamer_stats_enabled;
             if !stats_enabled {
                 // Disabling statistics must stop an existing collector even when
                 // the live-status request below fails or no room can be resolved.
@@ -1271,7 +1282,7 @@ impl AppService {
             }
             let result = match streamer.platform {
                 Platform::Bilibili => {
-                    self.check_bilibili_live_streamer(streamer, stats_enabled)
+                    self.check_bilibili_live_streamer(streamer, room_id, stats_enabled)
                         .await?
                 }
                 Platform::Youtube => {
@@ -1315,9 +1326,10 @@ impl AppService {
     async fn check_bilibili_live_streamer(
         &self,
         streamer: &Streamer,
+        room_id: Option<String>,
         stats_enabled: bool,
     ) -> AppResult<Option<(bool, LiveSnapshot)>> {
-        let room_id = match streamer.room_id.clone() {
+        let room_id = match room_id {
             Some(room_id) => Some(room_id),
             None => match self.bili_client().resolve_room_id(&streamer.mid).await {
                 Ok(room_id) => {
@@ -1364,15 +1376,24 @@ impl AppService {
                 .await
             {
                 Ok(session) => {
-                    if let Some(old) = old_session.filter(|old| old.id != session.id) {
-                        self.live_stats.stop(streamer.id, snapshot.checked_at).await;
+                    let monitored = self
+                        .live_stats
+                        .monitor(
+                            self.store.clone(),
+                            self.bili_client(),
+                            streamer.id,
+                            &room_id,
+                            Some(&session),
+                            snapshot.checked_at,
+                        )
+                        .await;
+                    if let Err(error) = monitored {
+                        tracing::warn!(%error, streamer_id = streamer.id, "切换直播采集场次失败");
+                    } else if let Some(old) = old_session.filter(|old| old.id != session.id) {
                         self.store
                             .finish_open_live_session(old.id, snapshot.checked_at)
                             .await?;
                     }
-                    self.live_stats
-                        .start(self.store.clone(), self.bili_client(), session)
-                        .await;
                 }
                 Err(error) => {
                     tracing::warn!(%error, streamer_id = streamer.id, "创建直播数据场次失败");
@@ -1380,8 +1401,20 @@ impl AppService {
             }
         } else if stats_enabled {
             let open_session = self.store.latest_open_live_session(streamer.id).await?;
-            self.live_stats.stop(streamer.id, snapshot.checked_at).await;
-            if let Some(session) = open_session {
+            let monitored = self
+                .live_stats
+                .monitor(
+                    self.store.clone(),
+                    self.bili_client(),
+                    streamer.id,
+                    &room_id,
+                    None,
+                    snapshot.checked_at,
+                )
+                .await;
+            if let Err(error) = monitored {
+                tracing::warn!(%error, streamer_id = streamer.id, "切换离线收入采集失败");
+            } else if let Some(session) = open_session {
                 self.store
                     .finish_open_live_session(session.id, snapshot.checked_at)
                     .await?;

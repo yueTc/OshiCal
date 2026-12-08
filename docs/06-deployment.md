@@ -274,6 +274,8 @@ sqlite3 $backup "PRAGMA integrity_check;"
 
 启用直播数据采集后，服务端和本地采集客户端将普通礼物、大航海、醒目留言按场次写入 `live_revenue_events`。客户端连接服务端时，明细在服务端数据库中查询。服务端数据库位置取 `OSHICAL_DB_PATH`（默认 `./data/oshical.db`），本地客户端使用应用数据目录内的 `oshical.db`。
 
+开启全局及对应主播的直播数据采集后，未开播时也会维持直播间连接。平台推送的离线付费礼物及大航海凭据写入 `offline_revenue_events`，按 `event_at_us`（UTC Unix 微秒）归入收入汇总。采集自启用后收到的事件开始，断线期间或平台未推送的流水无法从该连接补录。
+
 用 SQLite 只读打开采集端数据库，将下方的 `:session_id` 绑定为场次 ID，或直接替换为该 ID。
 
 ```sql
