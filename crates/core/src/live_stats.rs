@@ -530,6 +530,9 @@ async fn run_collector(
     token: CollectorToken,
 ) {
     let mut retry_delay = RECONNECT_DELAY;
+    let mut room_hash = DefaultHasher::new();
+    room_id.hash(&mut room_hash);
+    let reconnect_jitter = Duration::from_millis(room_hash.finish() % 1000);
     let ended_at = loop {
         if !token.is_current() {
             return;
@@ -564,8 +567,7 @@ async fn run_collector(
                     }
                     delay
                 };
-                let current_delay =
-                    current_delay + Duration::from_millis(rand::random_range(0..1000));
+                let current_delay = current_delay + reconnect_jitter;
                 tracing::warn!(
                     %error,
                     %room_id,
