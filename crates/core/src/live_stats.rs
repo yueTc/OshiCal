@@ -2622,7 +2622,7 @@ mod tests {
         );
 
         let resumes_at = midnight + chrono::Duration::minutes(20);
-        let next = store
+        let resumed = store
             .ensure_live_session(
                 streamer.id,
                 "123",
@@ -2634,6 +2634,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(resumed.id, session.id);
         sqlx::query(
             "CREATE TRIGGER reject_offline_revenue BEFORE INSERT ON offline_revenue_events
                      BEGIN SELECT RAISE(ABORT, 'offline receipts rejected'); END",
@@ -2641,14 +2642,39 @@ mod tests {
         .execute(store.pool())
         .await
         .unwrap();
-        assert!(room.switch(&store, Some(&next), resumes_at).await.is_err());
+        assert!(room
+            .switch(&store, Some(&resumed), resumes_at)
+            .await
+            .is_err());
         assert!(room.session_id.is_none());
         assert_eq!(room.stats.pending_revenue_events.len(), 1);
         sqlx::query("DROP TRIGGER reject_offline_revenue")
             .execute(store.pool())
             .await
             .unwrap();
-        room.switch(&store, Some(&next), resumes_at).await.unwrap();
+        room.switch(&store, Some(&resumed), resumes_at)
+            .await
+            .unwrap();
+        parse_live_message(&mut room.stats, &offline_gift);
+        assert_eq!(room.stats.revenue_cents, 100);
+        assert!(room.stats.pending_revenue_events.is_empty());
+        room.switch(&store, None, resumes_at).await.unwrap();
+
+        let next_start = resumes_at + chrono::Duration::hours(1);
+        let next = store
+            .ensure_live_session(
+                streamer.id,
+                "123",
+                "test",
+                "new",
+                None,
+                next_start,
+                next_start,
+            )
+            .await
+            .unwrap();
+        assert_ne!(next.id, session.id);
+        room.switch(&store, Some(&next), next_start).await.unwrap();
         parse_live_message(&mut room.stats, &offline_gift);
         assert_eq!(room.stats.revenue_cents, 0);
         assert!(room.stats.connection_established);
