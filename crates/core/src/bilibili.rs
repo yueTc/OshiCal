@@ -15,7 +15,7 @@ use url::form_urlencoded::Serializer;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     reserve_room_id_from_url, AccountSearchResult, DynamicPost, LiveRoomOwner, LiveSnapshot,
-    ReserveCard,
+    Platform, ReserveCard,
 };
 
 const USER_AGENT_VALUE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
@@ -66,12 +66,6 @@ pub struct QrLoginPoll {
     pub status: QrLoginStatus,
     pub message: String,
     pub cookie: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct FetchedDynamic {
-    pub post: DynamicPost,
-    pub fetched_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -537,6 +531,7 @@ impl BilibiliClient {
                     .and_then(value_to_string)
                     .filter(|value| value != "0");
                 Some(AccountSearchResult {
+                    platform: Platform::Bilibili,
                     mid,
                     name,
                     avatar_url,
@@ -545,9 +540,12 @@ impl BilibiliClient {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
+                    handle: None,
+                    profile_url: None,
                     room_id,
                     fans: item.get("fans").and_then(Value::as_u64).unwrap_or(0),
                     is_live: item.get("is_live").and_then(Value::as_i64).unwrap_or(0) == 1,
+                    live_url: None,
                 })
             })
             .collect())
@@ -694,13 +692,17 @@ impl BilibiliClient {
             .unwrap_or(0);
         let room_id = self.resolve_room_id(mid).await.ok().flatten();
         Ok(AccountSearchResult {
+            platform: Platform::Bilibili,
             mid: mid.to_owned(),
             name,
             avatar_url,
             sign,
+            handle: None,
+            profile_url: None,
             room_id,
             fans,
             is_live: false,
+            live_url: None,
         })
     }
 
@@ -790,6 +792,7 @@ impl BilibiliClient {
             .filter(|value| !value.is_empty())
             .and_then(normalize_image_url);
         Ok(LiveSnapshot {
+            platform: Platform::Bilibili,
             is_live: live_status == 1,
             title: data
                 .get("title")
@@ -798,6 +801,7 @@ impl BilibiliClient {
                 .to_owned(),
             cover_url: cover,
             live_url: Some(format!("https://live.bilibili.com/{room_id}")),
+            live_video_id: None,
             online: data.get("online").and_then(Value::as_u64).unwrap_or(0),
             started_at,
             checked_at: Utc::now(),
@@ -847,23 +851,11 @@ impl BilibiliClient {
     }
 
     pub async fn fetch_dynamics(&self, mid: &str, limit: usize) -> AppResult<Vec<DynamicPost>> {
-        Ok(self
-            .fetch_dynamics_with_times(mid, limit)
-            .await?
-            .into_iter()
-            .map(|item| item.post)
-            .collect())
-    }
-
-    pub(crate) async fn fetch_dynamics_with_times(
-        &self,
-        mid: &str,
-        limit: usize,
-    ) -> AppResult<Vec<FetchedDynamic>> {
         validate_mid(mid)?;
         let limit = limit.clamp(1, 40);
         let mut posts = Vec::new();
         let mut offset = String::new();
+        let mut reserve_start_times: BTreeMap<String, Option<DateTime<Utc>>> = BTreeMap::new();
         for _ in 0..2 {
             let mut params = BTreeMap::new();
             params.insert("host_mid".to_owned(), mid.to_owned());
@@ -873,8 +865,6 @@ impl BilibiliClient {
             let value = self
                 .get_signed("/x/polymer/web-dynamic/v1/feed/space", params)
                 .await?;
-            // 每页预约的相对日期以这一页的读取时间为准，翻页或后续识别可能跨零点。
-            let fetched_at = Utc::now();
             let data = value.get("data").ok_or_else(|| AppError::External {
                 code: "BILI_DYNAMIC".to_owned(),
                 message: "动态列表为空".to_owned(),
@@ -888,8 +878,37 @@ impl BilibiliClient {
                 break;
             }
             for item in items {
-                if let Some(post) = parse_dynamic_item(&item) {
-                    posts.push(FetchedDynamic { post, fetched_at });
+                if let Some(mut post) = parse_dynamic_item(&item) {
+                    if let Some(reserve) = post.reserve.as_mut().filter(|reserve| reserve.is_live())
+                    {
+                        if let Some(reserve_id) = reserve.reserve_id.clone() {
+                            let cached_start_at = reserve_start_times.get(&reserve_id).cloned();
+                            let fetched_start_at = match cached_start_at {
+                                Some(start_at) => start_at,
+                                None => {
+                                    let start_at =
+                                        match self.fetch_reserve_start_at(&reserve_id).await {
+                                            Ok(start_at) => start_at,
+                                            Err(error) => {
+                                                tracing::debug!(
+                                                    %error,
+                                                    %reserve_id,
+                                                    post_id = %post.id,
+                                                    "B 站预约真实时间获取失败，回退到预约卡文案"
+                                                );
+                                                None
+                                            }
+                                        };
+                                    reserve_start_times.insert(reserve_id, start_at);
+                                    start_at
+                                }
+                            };
+                            if fetched_start_at.is_some() {
+                                reserve.actual_start_at = fetched_start_at;
+                            }
+                        }
+                    }
+                    posts.push(post);
                     if posts.len() >= limit {
                         return Ok(posts);
                     }
@@ -910,6 +929,26 @@ impl BilibiliClient {
             }
         }
         Ok(posts)
+    }
+
+    async fn fetch_reserve_start_at(&self, reserve_id: &str) -> AppResult<Option<DateTime<Utc>>> {
+        if reserve_id.is_empty()
+            || !reserve_id
+                .chars()
+                .all(|character| character.is_ascii_digit())
+        {
+            return Err(AppError::validation("预约 id 必须是数字"));
+        }
+        // This endpoint requires a signed-in viewer. Anonymous sessions only get
+        // -101, so skip the request and keep the card-text fallback instead.
+        if self.user_cookie.read().await.is_none() {
+            return Ok(None);
+        }
+        let url = format!(
+            "https://api.bilibili.com/x/new-reserve/up/reserve/info?from=1&id={reserve_id}"
+        );
+        let value = self.get_public(&url, "https://www.bilibili.com/").await?;
+        Ok(reserve_start_at_from_value(&value))
     }
 }
 
@@ -1202,6 +1241,25 @@ fn value_to_string(value: &Value) -> Option<String> {
     }
 }
 
+fn reserve_start_at_from_value(value: &Value) -> Option<DateTime<Utc>> {
+    let timestamp = value
+        .pointer("/data/live_plan_start_time")
+        .and_then(|value| match value {
+            Value::String(value) => value.parse::<i64>().ok(),
+            Value::Number(value) => value.as_i64(),
+            _ => None,
+        })
+        .filter(|timestamp| *timestamp > 0)?;
+    // The endpoint currently returns Unix seconds, but accepting milliseconds
+    // makes the parser tolerant of a future response-format change.
+    let timestamp = if timestamp >= 100_000_000_000 {
+        timestamp / 1000
+    } else {
+        timestamp
+    };
+    DateTime::<Utc>::from_timestamp(timestamp, 0)
+}
+
 fn parse_fan_count(value: &Value) -> AppResult<u64> {
     value
         .get("data")
@@ -1264,6 +1322,11 @@ fn parse_bili_time(value: &str) -> Option<DateTime<Utc>> {
 }
 
 fn parse_dynamic_item(item: &Value) -> Option<DynamicPost> {
+    parse_dynamic_item_with_depth(item, 0)
+}
+
+// Bound nested reposts; deleted/unavailable originals must not discard the outer post.
+fn parse_dynamic_item_with_depth(item: &Value, depth: usize) -> Option<DynamicPost> {
     let id = item.get("id_str").and_then(Value::as_str)?.to_owned();
     let modules = item.get("modules")?;
     let author = modules.get("module_author")?;
@@ -1344,7 +1407,7 @@ fn parse_dynamic_item(item: &Value) -> Option<DynamicPost> {
         .and_then(|value| value.get("jump_url"))
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty());
-    let reserve = reserve_value.map(|reserve| ReserveCard {
+    let mut reserve = reserve_value.map(|reserve| ReserveCard {
         title: reserve
             .get("title")
             .and_then(Value::as_str)
@@ -1360,7 +1423,44 @@ fn parse_dynamic_item(item: &Value) -> Option<DynamicPost> {
         room_id: reserve_jump_url.and_then(reserve_room_id_from_url),
         jump_url: reserve_jump_url.map(ToOwned::to_owned),
         stype: reserve.get("stype").and_then(Value::as_i64),
+        reserve_id: reserve.get("rid").and_then(value_to_string),
+        actual_start_at: None,
     });
+
+    if depth < 4 {
+        if let Some(original) = item
+            .get("orig")
+            .and_then(|original| parse_dynamic_item_with_depth(original, depth + 1))
+        {
+            // Keep publisher and original author distinct. This text also enters the
+            // analysis digest, so a changed original invalidates the cached result.
+            let china = FixedOffset::east_opt(8 * 3600).expect("china offset");
+            let original_reserve = original.reserve.as_ref().map_or_else(String::new, |card| {
+                format!(
+                    "\n原动态预约卡：{}\n{}\n原动态预约链接：{}",
+                    card.title,
+                    card.description,
+                    card.jump_url.as_deref().unwrap_or_default()
+                )
+            });
+            text = format!(
+                "转发者：{author_name}（MID：{author_mid}）\n转发附言：\n{text}\n\n[被转发动态]\n原动态发起人：{}（MID：{}）\n原动态编号：{}\n原动态链接：{}\n原动态发布时间：{}（北京时间）\n原动态正文：\n{}{original_reserve}\n[/被转发动态]",
+                original.author_name,
+                original.author_mid,
+                original.id,
+                original.source_url,
+                original.published_at.with_timezone(&china).format("%Y-%m-%d %H:%M:%S"),
+                original.text,
+            );
+            for image in original.images {
+                if !images.contains(&image) {
+                    images.push(image);
+                }
+            }
+            images.truncate(9);
+            reserve = reserve.or(original.reserve);
+        }
+    }
 
     if text.is_empty() && images.is_empty() && reserve.is_none() {
         return None;
@@ -1475,7 +1575,94 @@ mod tests {
             Some("https://live.bilibili.com/22625027")
         );
         assert_eq!(reserve.stype, Some(2));
+        assert_eq!(reserve.reserve_id.as_deref(), Some("99999"));
+        assert!(reserve.actual_start_at.is_none());
         assert!(reserve.is_live());
+    }
+
+    #[test]
+    fn reserve_start_time_accepts_seconds_strings_and_milliseconds() {
+        let seconds = json!({"data": {"live_plan_start_time": 1796702400}});
+        let seconds_as_string = json!({"data": {"live_plan_start_time": "1796702400"}});
+        let milliseconds = json!({"data": {"live_plan_start_time": 1796702400000_i64}});
+        let expected = DateTime::parse_from_rfc3339("2026-12-08T04:00:00+00:00")
+            .expect("expected time")
+            .with_timezone(&Utc);
+        assert_eq!(reserve_start_at_from_value(&seconds), Some(expected));
+        assert_eq!(
+            reserve_start_at_from_value(&seconds_as_string),
+            Some(expected)
+        );
+        assert_eq!(reserve_start_at_from_value(&milliseconds), Some(expected));
+        assert!(
+            reserve_start_at_from_value(&json!({"data": {"live_plan_start_time": 0}})).is_none()
+        );
+    }
+
+    #[test]
+    fn repost_keeps_original_author_content_images_and_reservation() {
+        let original = json!({
+            "id_str": "original-1", "type": "DYNAMIC_TYPE_DRAW",
+            "modules": {
+                "module_author": {"mid": 200, "name": "原主播", "pub_ts": 1794499200},
+                "module_dynamic": {
+                    "desc": {"text": "明晚八点在我的直播间见"},
+                    "major": {"draw": {"items": [{"src": "//i0.hdslb.com/bfs/original.jpg"}]}},
+                    "additional": {"reserve": {
+                        "title": "原主播歌回", "desc1": {"text": "直播预约"},
+                        "jump_url": "https://live.bilibili.com/12345", "stype": 2
+                    }}
+                }
+            }
+        });
+        let item = json!({
+            "id_str": "repost-1", "type": "DYNAMIC_TYPE_FORWARD",
+            "modules": {
+                "module_author": {"mid": 100, "name": "转发者", "pub_ts": 1794585600},
+                "module_dynamic": {"desc": {"text": "来支持一下"}}
+            },
+            "orig": original
+        });
+        let post = parse_dynamic_item(&item).unwrap();
+        assert_eq!(post.author_mid, "100");
+        assert_eq!(post.author_name, "转发者");
+        assert!(post.text.contains("原动态发起人：原主播（MID：200）"));
+        assert!(post.text.contains("原动态编号：original-1"));
+        assert!(post.text.contains("https://t.bilibili.com/original-1"));
+        assert!(post.text.contains("原动态发布时间："));
+        assert!(post.text.contains("明晚八点在我的直播间见"));
+        assert!(post.text.contains("转发附言：\n来支持一下"));
+        assert_eq!(post.images, vec!["https://i0.hdslb.com/bfs/original.jpg"]);
+        assert_eq!(
+            post.reserve.unwrap().live_room_id().as_deref(),
+            Some("12345")
+        );
+
+        let mut changed = item.clone();
+        changed["orig"]["modules"]["module_author"]["name"] = json!("原主播新昵称");
+        assert_ne!(post.text, parse_dynamic_item(&changed).unwrap().text);
+        changed["modules"]["module_dynamic"]["desc"]["text"] = json!("");
+        assert!(parse_dynamic_item(&changed).is_some(), "纯转发仍保留原文");
+    }
+
+    #[test]
+    fn deleted_original_keeps_repost_comment_and_nested_reposts_are_bounded() {
+        let mut item = json!({
+            "id_str": "outer", "type": "DYNAMIC_TYPE_FORWARD",
+            "modules": {
+                "module_author": {"mid": 100, "name": "转发者", "pub_ts": 1794585600},
+                "module_dynamic": {"desc": {"text": "附言"}}
+            },
+            "orig": {"type": "DYNAMIC_TYPE_NONE"}
+        });
+        assert_eq!(parse_dynamic_item(&item).unwrap().text, "附言");
+        for _ in 0..8 {
+            let mut outer = item.clone();
+            outer["orig"] = item;
+            item = outer;
+        }
+        let post = parse_dynamic_item(&item).unwrap();
+        assert_eq!(post.text.matches("[被转发动态]").count(), 4);
     }
 
     #[test]

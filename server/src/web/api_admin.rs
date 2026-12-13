@@ -731,9 +731,13 @@ async fn resolve_streamer_id(
     let created = state
         .service
         .add_subscription(AddSubscription {
+            platform: oshical_core::Platform::Bilibili,
             mid: mid.to_owned(),
             name: non_empty(name),
             avatar_url: non_empty(avatar_url),
+            handle: None,
+            profile_url: None,
+            uploads_playlist_id: None,
             room_id: non_empty(room_id),
             aliases: None,
             schedule_enabled: true,
@@ -1245,6 +1249,7 @@ pub async fn test_ai_credential(
         api_key: plain_api_key,
         model: record.model.clone(),
         prompt_version: settings.llm_prompt_version,
+        reasoning_effort: settings.llm_reasoning_effort,
     };
 
     let actor = ctx.actor();

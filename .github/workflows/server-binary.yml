@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout
@@ -46,7 +47,12 @@ jobs:
             echo "标签 $RELEASE_REF_NAME 与 server/Cargo.toml 版本 $tag 不一致" >&2
             exit 1
           fi
+          channel=stable
+          if [[ "$version" == *-beta.* ]]; then
+            channel=beta
+          fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
   build:
@@ -95,7 +101,7 @@ jobs:
         run: npm ci
 
       - name: Build web assets
-        run: npm run build:web
+        run: npm run build:webapp
 
       - name: Build server binary
         run: cargo build --release -p oshical-server --locked --target ${{ matrix.target }}
@@ -112,7 +118,7 @@ jobs:
           mkdir -p "$stage/dist"
           cp "target/${{ matrix.target }}/release/oshical-server" "$stage/oshical-server"
           chmod 755 "$stage/oshical-server"
-          cp -r dist/. "$stage/dist/"
+          cp -r dist-web/. "$stage/dist/"
           cp .env.example "$stage/.env.example"
           cp docs/06-deployment.md "$stage/DEPLOYMENT.md"
           {
@@ -136,7 +142,7 @@ jobs:
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Path (Join-Path $stage 'dist') -Force | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/oshical-server.exe" (Join-Path $stage 'oshical-server.exe')
-          Copy-Item 'dist/*' (Join-Path $stage 'dist') -Recurse -Force
+          Copy-Item 'dist-web/*' (Join-Path $stage 'dist') -Recurse -Force
           Copy-Item '.env.example' (Join-Path $stage '.env.example')
           Copy-Item 'docs/06-deployment.md' (Join-Path $stage 'DEPLOYMENT.md')
           $readme = @(
@@ -171,11 +177,31 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
       - name: Download packages
         uses: actions/download-artifact@v4
         with:
           path: packages
           merge-multiple: true
+
+      - name: Locate server release notes
+        id: release_notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mapfile -t notes < <(find docs -maxdepth 1 -type f -name "*-release-server-${VERSION}.md" -print)
+          if (( ${#notes[@]} != 1 )); then
+            echo "版本 $VERSION 必须恰好有一份 docs/*-release-server-$VERSION.md，实际 ${#notes[@]} 份" >&2
+            exit 1
+          fi
+          test -s "${notes[0]}"
+          printf 'path=%s\n' "${notes[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Checksums
         shell: bash
@@ -199,6 +225,8 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
+          CHANNEL: ${{ needs.meta.outputs.channel }}
+          RELEASE_NOTES: ${{ steps.release_notes.outputs.path }}
         run: |
           set -euo pipefail
           for attempt in $(seq 1 60); do
@@ -211,10 +239,16 @@ jobs:
           done
           echo "等待超时，兜底创建 release $TAG"
           # --latest=false：服务端发布不能抢走桌面端的 "latest" 通道。
+          release_flags=(--latest=false)
+          manifest_tag="server-latest"
+          if [[ "$CHANNEL" == "beta" ]]; then
+            release_flags+=(--prerelease)
+            manifest_tag="server-beta"
+          fi
           gh release create "$TAG" --repo "$REPOSITORY" \
-            --target "$GITHUB_SHA" --latest=false \
+            --target "$GITHUB_SHA" "${release_flags[@]}" \
             --title "OshiCal Server v$VERSION" \
-            --notes "服务端 $VERSION。编译产物：linux-x86_64.tar.gz、windows-x86_64.zip；镜像清单见 server-latest。"
+            --notes-file "$RELEASE_NOTES"
 
       - name: Upload binaries
         shell: bash

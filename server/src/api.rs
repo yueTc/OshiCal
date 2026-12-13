@@ -9,11 +9,19 @@ use crate::jobs::{
     job_progress_message, RefreshJob, RefreshJobAccepted, RefreshJobManager, RefreshJobProgress,
 };
 use crate::secrets::{
-    bind_persisted_llm_secret_url, load_persisted_llm_secret, save_persisted_llm_secret,
-    SecretVault,
+    bind_persisted_llm_secret_url, clear_persisted_youtube_api_key,
+    clear_persisted_youtube_web_session, llm_secret_status, load_persisted_bili_secret,
+    load_persisted_llm_secret, load_persisted_youtube_api_key, load_persisted_youtube_oauth,
+    load_persisted_youtube_web_session, save_persisted_llm_secret, save_persisted_youtube_api_key,
+    save_persisted_youtube_web_session, youtube_api_key_status, youtube_web_session_status,
+    SecretVault, YoutubeSecretStatus,
 };
 use crate::sync_api;
 use crate::update_manager::{ServerUpdateManager, ServerUpdateSettings, ServerUpdateView};
+use crate::youtube_oauth::{
+    oauth_callback, runtime_youtube_access_token, youtube_feature_enabled, youtube_runtime,
+    YouTubeError, YouTubeOAuthStatus,
+};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::uri::{Authority, Uri};
@@ -24,10 +32,11 @@ use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::SinkExt;
+use oshical_core::settings::ReasoningEffort;
 use oshical_core::{
     load_settings, AppError, AppService, AppSettings, LlmConfig, LlmDiscoveryConfig, NewSchedule,
-    NewWeeklyScheduleRule, ProxyTestInput, RevenueWindow, RevenueWindows, SqliteStore,
-    SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule,
+    NewWeeklyScheduleRule, ProxyTestInput, RevenueWindow, RevenueWindows, RuntimeSecrets,
+    SqliteStore, SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,8 +57,76 @@ pub struct AppState {
     pub hub: broadcast::Sender<Value>,
     pub jobs: RefreshJobManager,
     pub updates: ServerUpdateManager,
-    /// 多用户网页端的运行时：配置、Cookie 策略、审计密钥、令牌 pepper、验证码与邮件。
     pub web: Arc<crate::web::WebRuntime>,
+}
+
+/// Rebuild the complete runtime secret set from the encrypted vault.
+///
+/// YouTube credential changes must not wipe unrelated runtime values. This
+/// helper only reads persisted secrets and swaps the service's clients/secret
+/// snapshot; it never refreshes OAuth or performs another network request.
+pub(crate) async fn sync_runtime_secrets_from_vault(state: &AppState) -> Result<(), AppError> {
+    let store = state.service.store();
+    let mut first_error = None;
+    // A corrupt or temporarily unreadable slot must clear that credential from
+    // the live runtime, not leave an older plaintext copy usable in memory.
+    let youtube_api_key = match load_persisted_youtube_api_key(store, &state.secret_vault).await {
+        Ok(value) => value.map(|persisted| persisted.api_key),
+        Err(error) => {
+            tracing::warn!(%error, "读取 YouTube API Key 以同步运行时凭据失败");
+            first_error.get_or_insert(error);
+            None
+        }
+    };
+    let youtube_oauth_access_token =
+        match load_persisted_youtube_oauth(store, &state.secret_vault).await {
+            Ok(value) => value.and_then(|persisted| runtime_youtube_access_token(&persisted.token)),
+            Err(error) => {
+                tracing::warn!(%error, "读取 YouTube OAuth 以同步运行时凭据失败");
+                first_error.get_or_insert(error);
+                None
+            }
+        };
+    let youtube_web_cookie =
+        match load_persisted_youtube_web_session(store, &state.secret_vault).await {
+            Ok(value) => value.map(|persisted| persisted.cookie),
+            Err(error) => {
+                tracing::warn!(%error, "读取 YouTube 网页会话以同步运行时凭据失败");
+                first_error.get_or_insert(error);
+                None
+            }
+        };
+    let bili_cookie = match load_persisted_bili_secret(store, &state.secret_vault).await {
+        Ok(value) => value
+            .map(|persisted| persisted.cookie)
+            .or_else(|| std::env::var("OSHICAL_BILI_COOKIE").ok()),
+        Err(error) => {
+            tracing::warn!(%error, "读取 B 站登录以同步运行时凭据失败");
+            first_error.get_or_insert(error);
+            None
+        }
+    };
+    // Keep the live model key (including an env/bootstrap-only value) untouched.
+    let llm_api_key = state.service.llm_api_key().await;
+
+    state
+        .service
+        .update_secrets(RuntimeSecrets {
+            bili_cookie: non_empty_secret(bili_cookie),
+            llm_api_key: non_empty_secret(llm_api_key),
+            youtube_api_key: non_empty_secret(youtube_api_key),
+            youtube_oauth_access_token: non_empty_secret(youtube_oauth_access_token),
+            youtube_web_cookie: non_empty_secret(youtube_web_cookie),
+        })
+        .await?;
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn non_empty_secret(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
 }
 
 #[derive(Debug, Serialize)]
@@ -68,11 +145,23 @@ pub(crate) struct ApiError {
 impl From<AppError> for ApiError {
     fn from(value: AppError) -> Self {
         let status = match &value {
+            AppError::Shared { code, .. } => match *code {
+                "VALIDATION_ERROR" | "URL_ERROR" => StatusCode::BAD_REQUEST,
+                "REMOTE_UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
+                "NOT_FOUND" => StatusCode::NOT_FOUND,
+                "NOT_CONFIGURED" => StatusCode::SERVICE_UNAVAILABLE,
+                "DATABASE_ERROR" | "IO_ERROR" => StatusCode::INTERNAL_SERVER_ERROR,
+                code if code.starts_with("YOUTUBE_") => youtube_error_status(code),
+                _ => StatusCode::BAD_GATEWAY,
+            },
             AppError::Validation(_) | AppError::Url(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Database(_) | AppError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::External { code, .. } if code.starts_with("YOUTUBE_") => {
+                youtube_error_status(code)
+            }
             AppError::External { code, .. }
                 if matches!(
                     code.as_str(),
@@ -83,22 +172,43 @@ impl From<AppError> for ApiError {
             }
             _ => StatusCode::BAD_GATEWAY,
         };
-        let code = match &value {
-            AppError::External { code, .. }
-                if matches!(
-                    code.as_str(),
-                    "MIGRATION_STALE_PREVIEW" | "MIGRATION_PREVIEW_CONTENTION"
-                ) =>
-            {
-                code.clone()
-            }
-            _ => value.code().to_owned(),
-        };
+        // `AppError::api_code` preserves owned YOUTUBE_* codes while
+        // `AppError::code` retains the static projection used internally.
+        let code = value.api_code().to_owned();
         Self {
             code,
             message: value.to_string(),
             status,
         }
+    }
+}
+
+fn youtube_error_status(code: &str) -> StatusCode {
+    if let Some(status) = code
+        .strip_prefix("YOUTUBE_HTTP_")
+        .and_then(|value| value.parse::<u16>().ok())
+        .and_then(|value| StatusCode::from_u16(value).ok())
+        .filter(|status| status.is_client_error() || status.is_server_error())
+    {
+        return status;
+    }
+    match code {
+        "YOUTUBE_FEATURE_DISABLED" | "YOUTUBE_FORBIDDEN" | "YOUTUBE_OAUTH_ACCESS_DENIED" => {
+            StatusCode::FORBIDDEN
+        }
+        "YOUTUBE_API_KEY_INVALID"
+        | "YOUTUBE_INVALID_INPUT"
+        | "YOUTUBE_BAD_REQUEST"
+        | "YOUTUBE_OAUTH_REFRESH_TOKEN_MISSING"
+        | "YOUTUBE_OAUTH_STATE_INVALID" => StatusCode::BAD_REQUEST,
+        "YOUTUBE_NOT_CONFIGURED" => StatusCode::SERVICE_UNAVAILABLE,
+        "YOUTUBE_QUOTA_EXCEEDED" | "YOUTUBE_RATE_LIMITED" | "YOUTUBE_OAUTH_BUSY" => {
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        "YOUTUBE_UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
+        "YOUTUBE_NOT_FOUND" => StatusCode::NOT_FOUND,
+        "YOUTUBE_STORAGE_ERROR" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -108,7 +218,25 @@ impl From<serde_json::Error> for ApiError {
     }
 }
 
+impl From<YouTubeError> for ApiError {
+    fn from(value: YouTubeError) -> Self {
+        Self {
+            code: value.code.to_owned(),
+            message: value.message,
+            status: value.status,
+        }
+    }
+}
+
 impl ApiError {
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: "NOT_FOUND".to_owned(),
+            message: message.into(),
+            status: StatusCode::NOT_FOUND,
+        }
+    }
+
     fn forbidden(message: impl Into<String>) -> Self {
         Self {
             code: "FORBIDDEN".to_owned(),
@@ -125,11 +253,11 @@ impl ApiError {
         }
     }
 
-    fn not_found(message: impl Into<String>) -> Self {
+    fn youtube_disabled() -> Self {
         Self {
-            code: "NOT_FOUND".to_owned(),
-            message: message.into(),
-            status: StatusCode::NOT_FOUND,
+            code: "YOUTUBE_FEATURE_DISABLED".to_owned(),
+            message: "YouTube 功能未开启".to_owned(),
+            status: StatusCode::FORBIDDEN,
         }
     }
 }
@@ -170,6 +298,19 @@ pub fn build_router(state: AppState) -> Router {
     let migration_lock = MigrationApplyLock::default();
     let protected = Router::new()
         .route("/api/search", get(search_accounts))
+        .route("/api/youtube/search", get(search_youtube_accounts))
+        .route(
+            "/api/youtube/subscriptions",
+            post(add_youtube_subscription_route),
+        )
+        .route(
+            "/api/youtube/subscriptions/{id}/links",
+            post(add_youtube_linked_account_route),
+        )
+        .route(
+            "/api/youtube/subscriptions/{id}/links/{mid}",
+            delete(remove_youtube_linked_account),
+        )
         .route(
             "/api/subscriptions",
             get(list_subscriptions).post(add_subscription),
@@ -211,6 +352,10 @@ pub fn build_router(state: AppState) -> Router {
             get(list_live_revenue_summaries),
         )
         .route(
+            "/api/live-sessions/{id}/online-samples",
+            get(list_live_online_samples),
+        )
+        .route(
             "/api/live-sessions/by-schedule/{id}",
             get(live_session_for_schedule),
         )
@@ -224,6 +369,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/update/check", post(check_server_update))
         .route("/api/system/update/install", post(install_server_update))
         .route("/api/secrets/llm", get(get_llm_secret).put(put_llm_secret))
+        .route(
+            "/api/secrets/youtube",
+            get(get_youtube_secrets)
+                .put(put_youtube_api_key)
+                .delete(delete_youtube_api_key),
+        )
+        .route("/api/youtube/oauth/start", post(start_youtube_oauth))
+        .route("/api/youtube/oauth/complete", post(complete_youtube_oauth))
+        .route("/api/youtube/oauth/refresh", post(refresh_youtube_oauth))
+        .route("/api/youtube/oauth/logout", post(logout_youtube_oauth))
+        .route(
+            "/api/youtube/session",
+            get(get_youtube_session)
+                .put(put_youtube_session)
+                .delete(delete_youtube_session),
+        )
+        .route("/api/youtube/session/status", get(get_youtube_session))
+        .route("/api/youtube/session/start", post(start_youtube_session))
+        .route("/api/youtube/status", get(get_youtube_status))
         .route(
             "/api/bilibili/login/qr",
             post(crate::bili_login::start_qr_login),
@@ -285,6 +449,7 @@ pub fn build_router(state: AppState) -> Router {
     // 多用户网页端命名空间始终挂载；旧桌面端 API 由配置开关决定是否仍然可用。
     let mut router = Router::new()
         .route("/api/health", get(health))
+        .route("/api/youtube/oauth/callback", get(oauth_callback))
         .nest("/api/web/v1", crate::web::router(state.clone()));
     if legacy_enabled {
         router = router.route("/api/ws", get(websocket)).merge(protected);
@@ -301,7 +466,15 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             reject_cross_site_unsafe_http,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request<axum::body::Body>| {
+                tracing::debug_span!(
+                    "http",
+                    method = %request.method(),
+                    path = %request.uri().path()
+                )
+            }),
+        )
         .layer(cors)
         .with_state(state)
 }
@@ -335,9 +508,9 @@ async fn reject_cross_site_unsafe_http(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    // 多用户网页端有自己的同源校验（`require_web_session` 用 WebConfig 里的
-    // `public_origin` / `extra_origins` 比对 Origin 与 Referer）。这里的旧校验只认
-    // 桌面端白名单，若一并套上去，线上自有域名会被误判成跨站而被 403。
+    // 多用户网页端有自己的同源校验（`require_web_session` 比对
+    // `WebConfig.public_origin` / `extra_origins`），旧校验只认桌面端白名单，
+    // 若一并套上去会把自有域名误判成跨站。这里放行 `/api/web/`。
     if request.uri().path().starts_with("/api/web/") {
         return next.run(request).await;
     }
@@ -402,13 +575,62 @@ async fn health(State(state): State<AppState>) -> ApiResult {
 #[derive(Debug, Deserialize)]
 struct SearchQuery {
     q: String,
+    #[serde(default)]
+    platform: Option<String>,
+}
+
+async fn require_youtube_enabled(state: &AppState) -> Result<(), ApiError> {
+    if youtube_feature_enabled(state.service.store()).await? {
+        Ok(())
+    } else {
+        Err(ApiError::youtube_disabled())
+    }
+}
+
+async fn require_streamer_youtube_enabled(
+    state: &AppState,
+    streamer_id: i64,
+) -> Result<(), ApiError> {
+    let streamer = state.service.store().get_streamer(streamer_id).await?;
+    if streamer.platform == oshical_core::models::Platform::Youtube {
+        require_youtube_enabled(state).await?;
+    }
+    Ok(())
 }
 
 async fn search_accounts(
     State(state): State<AppState>,
     Query(query): Query<SearchQuery>,
 ) -> ApiResult {
+    let platform = query
+        .platform
+        .as_deref()
+        .unwrap_or("bilibili")
+        .to_ascii_lowercase();
+    if platform == "youtube" {
+        require_youtube_enabled(&state).await?;
+        let results = youtube_runtime()
+            .search_channels(state.service.store(), &state.secret_vault, &query.q)
+            .await?;
+        return ok(results);
+    }
+    if platform != "bilibili" {
+        return Err(ApiError::from(AppError::validation(
+            "platform 只支持 bilibili 或 youtube",
+        )));
+    }
     let results = state.service.search_accounts(&query.q).await?;
+    ok(results)
+}
+
+async fn search_youtube_accounts(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let results = youtube_runtime()
+        .search_channels(state.service.store(), &state.secret_vault, &query.q)
+        .await?;
     ok(results)
 }
 
@@ -416,11 +638,114 @@ async fn list_subscriptions(State(state): State<AppState>) -> ApiResult {
     ok(state.service.list_subscriptions().await?)
 }
 
+async fn add_youtube_subscription_route(
+    State(state): State<AppState>,
+    Json(mut payload): Json<Value>,
+) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| ApiError::from(AppError::validation("添加主播请求必须是 JSON 对象")))?;
+    // The dedicated route is YouTube regardless of whether the caller supplied
+    // a platform field. This prevents a disabled YouTube feature from falling
+    // through to the Bilibili upstream path.
+    object.insert("platform".to_owned(), json!("youtube"));
+    add_subscription(State(state), Json(payload)).await
+}
+
 async fn add_subscription(
     State(state): State<AppState>,
-    Json(input): Json<oshical_core::models::AddSubscription>,
+    Json(mut payload): Json<Value>,
 ) -> ApiResult {
+    let platform = payload
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("bilibili")
+        .to_ascii_lowercase();
+    if platform == "youtube" {
+        require_youtube_enabled(&state).await?;
+        payload = prepare_youtube_subscription(&state, payload).await?;
+    } else if platform != "bilibili" {
+        return Err(ApiError::from(AppError::validation(
+            "platform 只支持 bilibili 或 youtube",
+        )));
+    }
+    let input: oshical_core::models::AddSubscription = serde_json::from_value(payload)?;
+    if platform == "youtube" {
+        return ok(state.service.store().add_subscription(&input).await?);
+    }
     ok(state.service.add_subscription(input).await?)
+}
+
+async fn prepare_youtube_subscription(
+    state: &AppState,
+    mut payload: Value,
+) -> Result<Value, ApiError> {
+    let input = payload
+        .get("mid")
+        .or_else(|| payload.get("channel"))
+        .or_else(|| payload.get("handle"))
+        .or_else(|| payload.get("url"))
+        .or_else(|| payload.get("input"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::from(AppError::validation(
+                "添加 YouTube 主播需要频道 ID、handle 或频道 URL",
+            ))
+        })?;
+    let channel = youtube_runtime()
+        .resolve_channel_input(state.service.store(), &state.secret_vault, input)
+        .await?;
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| ApiError::from(AppError::validation("添加主播请求必须是 JSON 对象")))?;
+    object.insert("platform".to_owned(), json!("youtube"));
+    object.insert(
+        "mid".to_owned(),
+        channel.get("mid").cloned().unwrap_or_default(),
+    );
+    object.insert(
+        "name".to_owned(),
+        channel.get("name").cloned().unwrap_or_default(),
+    );
+    object.insert(
+        "avatarUrl".to_owned(),
+        channel.get("avatarUrl").cloned().unwrap_or_default(),
+    );
+    object.insert(
+        "profileUrl".to_owned(),
+        channel.get("profileUrl").cloned().unwrap_or_default(),
+    );
+    object.insert(
+        "handle".to_owned(),
+        channel.get("handle").cloned().unwrap_or_default(),
+    );
+    object.insert(
+        "uploadsPlaylistId".to_owned(),
+        channel
+            .get("uploadsPlaylistId")
+            .cloned()
+            .unwrap_or_default(),
+    );
+    object.insert("roomId".to_owned(), Value::Null);
+    apply_youtube_subscription_defaults(object);
+    Ok(payload)
+}
+
+fn apply_youtube_subscription_defaults(object: &mut serde_json::Map<String, Value>) {
+    object
+        .entry("scheduleEnabled".to_owned())
+        .or_insert_with(|| json!(true));
+    object
+        .entry("liveNotifyEnabled".to_owned())
+        .or_insert_with(|| json!(true));
+    // Keep the server aligned with the model and desktop default. A newly added
+    // YouTube streamer starts with live statistics disabled until the user opts in.
+    object
+        .entry("liveStatsEnabled".to_owned())
+        .or_insert_with(|| json!(false));
 }
 
 async fn update_subscription(
@@ -456,15 +781,138 @@ struct AddLinkInput {
 async fn add_linked_account(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Json(input): Json<AddLinkInput>,
+    Json(payload): Json<Value>,
 ) -> ApiResult {
+    let platform = payload
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("bilibili")
+        .to_ascii_lowercase();
+    if platform == "youtube" {
+        require_youtube_enabled(&state).await?;
+        return add_youtube_linked_account(state, id, payload).await;
+    }
+    if platform != "bilibili" {
+        return Err(ApiError::from(AppError::validation(
+            "platform 只支持 bilibili 或 youtube",
+        )));
+    }
+    let input: AddLinkInput = serde_json::from_value(payload)?;
     ok(state.service.add_linked_account(id, &input.mid).await?)
+}
+
+async fn add_youtube_linked_account_route(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<Value>,
+) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    add_youtube_linked_account(state, id, payload).await
+}
+
+async fn add_youtube_linked_account(state: AppState, id: i64, payload: Value) -> ApiResult {
+    let input = payload
+        .get("mid")
+        .or_else(|| payload.get("channel"))
+        .or_else(|| payload.get("handle"))
+        .or_else(|| payload.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::from(AppError::validation(
+                "关联 YouTube 账号需要频道 ID、handle 或频道 URL",
+            ))
+        })?;
+    let parent = state
+        .service
+        .list_subscriptions()
+        .await?
+        .into_iter()
+        .find(|streamer| streamer.id == id)
+        .ok_or_else(|| ApiError::from(AppError::not_found(format!("主播 {id}"))))?;
+    if parent.platform != oshical_core::models::Platform::Youtube {
+        return Err(ApiError::from(AppError::validation(
+            "只能为 YouTube 主播关联 YouTube 频道",
+        )));
+    }
+    let channel = youtube_runtime()
+        .resolve_channel_input(state.service.store(), &state.secret_vault, input)
+        .await?;
+    let mid = channel
+        .get("mid")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::from(AppError::validation("YouTube 频道 ID 缺失")))?;
+    let name = channel
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let avatar = channel
+        .get("avatarUrl")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let handle = channel.get("handle").and_then(Value::as_str);
+    let profile_url = channel.get("profileUrl").and_then(Value::as_str);
+    let linked = state
+        .service
+        .store()
+        .add_linked_account_for_platform(
+            id,
+            oshical_core::models::Platform::Youtube,
+            mid,
+            name,
+            avatar,
+            handle,
+            profile_url,
+        )
+        .await?;
+    ok(linked)
 }
 
 async fn remove_linked_account(
     State(state): State<AppState>,
     Path((id, mid)): Path<(i64, String)>,
 ) -> ApiResult {
+    let youtube_link = state
+        .service
+        .list_subscriptions()
+        .await?
+        .into_iter()
+        .find(|streamer| streamer.id == id)
+        .is_some_and(|streamer| {
+            streamer.linked_accounts.iter().any(|account| {
+                account.mid == mid && account.platform == oshical_core::models::Platform::Youtube
+            })
+        });
+    if youtube_link {
+        require_youtube_enabled(&state).await?;
+    }
+    state
+        .service
+        .store()
+        .remove_linked_account(id, &mid)
+        .await?;
+    ok(json!({"streamerId": id, "mid": mid}))
+}
+
+async fn remove_youtube_linked_account(
+    State(state): State<AppState>,
+    Path((id, mid)): Path<(i64, String)>,
+) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let parent = state
+        .service
+        .list_subscriptions()
+        .await?
+        .into_iter()
+        .find(|streamer| streamer.id == id)
+        .ok_or_else(|| ApiError::from(AppError::not_found(format!("主播 {id}"))))?;
+    if parent.platform != oshical_core::models::Platform::Youtube {
+        return Err(ApiError::from(AppError::validation(
+            "只能删除 YouTube 主播的 YouTube 关联频道",
+        )));
+    }
     state
         .service
         .store()
@@ -478,6 +926,7 @@ async fn refresh_all(State(state): State<AppState>) -> ApiResult {
 }
 
 async fn refresh_streamer(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    require_streamer_youtube_enabled(&state, id).await?;
     let hub = state.hub.clone();
     let report = state
         .service
@@ -497,7 +946,10 @@ fn publish_job_progress(state: &AppState, job: &RefreshJob) {
 }
 
 async fn refresh_job_all(State(state): State<AppState>) -> ApiResult {
-    let registration = state.jobs.create_all();
+    let prepared = state.service.prepare_refresh_request(None).await?;
+    let registration = state
+        .jobs
+        .create_all_with_key(prepared.request_key().to_owned());
     let accepted = RefreshJobAccepted::from(&registration);
     if registration.created {
         publish_job_progress(&state, &registration.job);
@@ -520,7 +972,20 @@ async fn refresh_job_all(State(state): State<AppState>) -> ApiResult {
             ) {
                 publish_job_progress(&background, &job);
             }
-            match background.service.refresh_all().await {
+            let progress_registry = background.jobs.clone();
+            let progress_hub = background.hub.clone();
+            let progress_job_id = job_id.clone();
+            match background
+                .service
+                .refresh_prepared_with_progress(prepared, move |progress| {
+                    if let Some(job) =
+                        progress_registry.update_streamer_progress(&progress_job_id, &progress)
+                    {
+                        let _ = progress_hub.send(job_progress_message(&job));
+                    }
+                })
+                .await
+            {
                 Ok(report) => {
                     let stage = if report.failed_streamers.is_empty() {
                         "全量刷新完成"
@@ -544,9 +1009,18 @@ async fn refresh_job_all(State(state): State<AppState>) -> ApiResult {
 
 async fn refresh_job_streamer(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let streamer = state.service.store().get_streamer(id).await?;
-    let registration = state
-        .jobs
-        .create_streamer(streamer.id, streamer.name.clone());
+    if streamer.platform == oshical_core::models::Platform::Youtube {
+        require_youtube_enabled(&state).await?;
+    }
+    let prepared = state
+        .service
+        .prepare_refresh_request(Some(streamer.id))
+        .await?;
+    let registration = state.jobs.create_streamer_with_key(
+        streamer.id,
+        streamer.name.clone(),
+        prepared.request_key().to_owned(),
+    );
     let accepted = RefreshJobAccepted::from(&registration);
     if registration.created {
         publish_job_progress(&state, &registration.job);
@@ -561,7 +1035,7 @@ async fn refresh_job_streamer(State(state): State<AppState>, Path(id): Path<i64>
             let progress_job_id = job_id.clone();
             let result = background
                 .service
-                .refresh_streamer_with_progress(id, move |progress| {
+                .refresh_prepared_with_progress(prepared, move |progress| {
                     if let Some(job) =
                         progress_registry.update_streamer_progress(&progress_job_id, &progress)
                     {
@@ -571,10 +1045,15 @@ async fn refresh_job_streamer(State(state): State<AppState>, Path(id): Path<i64>
                 .await;
             match result {
                 Ok(report) => {
-                    let stage = if report.failed_streamers.is_empty() {
-                        "主播刷新完成"
-                    } else {
-                        "主播刷新完成，部分来源失败"
+                    let shared_all = background
+                        .jobs
+                        .get(&job_id)
+                        .is_some_and(|job| job.progress.stage.contains("共享全量结果"));
+                    let stage = match (shared_all, report.failed_streamers.is_empty()) {
+                        (true, true) => "已完成共享全量刷新",
+                        (true, false) => "共享全量刷新完成，部分来源失败",
+                        (false, true) => "主播刷新完成",
+                        (false, false) => "主播刷新完成，部分来源失败",
                     };
                     if let Some(job) = background.jobs.finish(&job_id, report, stage) {
                         publish_job_progress(&background, &job);
@@ -602,19 +1081,107 @@ async fn refresh_job_status(
     ok(job)
 }
 
-async fn test_llm(State(state): State<AppState>, Json(config): Json<LlmConfig>) -> ApiResult {
-    ok(state.service.test_llm(config).await?)
+/// `/api/llm/test` 的请求体。
+///
+/// 与 `LlmConfig` 的差别只在宽松度：`apiKey` 可缺省，
+/// 缺省时由服务端用已保存的密钥补齐，所以客户端不必回显明文。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmProbeInput {
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    prompt_version: Option<String>,
+    /// `auto` / `low` / `medium` / `high`；`auto` 等价于不发该字段。
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
-async fn test_proxy(State(state): State<AppState>, Json(input): Json<ProxyTestInput>) -> ApiResult {
-    ok(state.service.test_proxy(input.proxy_port).await?)
+/// `/api/llm/models` 的请求体。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmModelsInput {
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    /// 与 `/api/llm/test` 保持同一份请求体形状。列表接口不发送思考程度，
+    /// 但传了非法值仍然报错，免得界面以为写错了字段却毫无反应。
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+/// 把 `reasoningEffort` 字符串翻译成枚举。
+///
+/// 空值 / 缺省视为 `Auto`；能解析就直接用；无法解析时明确报错，
+/// 免得界面写错一个值却被静默降级成默认行为。
+fn parse_reasoning_effort(raw: Option<&str>) -> Result<ReasoningEffort, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(ReasoningEffort::Auto);
+    };
+    ReasoningEffort::parse(raw).ok_or_else(|| {
+        ApiError::from(AppError::validation(
+            "思考程度必须是 auto、low、medium 或 high 之一",
+        ))
+    })
+}
+
+/// 解析一次 LLM 探测要用的密钥。
+///
+/// 请求里带了非空 `apiKey` 就直接用（方便临时试别的 key）；
+/// 否则返回空串，交给 `AppService` 用它掌握的运行时绑定关系补默认密钥。
+fn llm_probe_api_key(provided: Option<&str>) -> String {
+    provided
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn test_llm(State(state): State<AppState>, Json(input): Json<LlmProbeInput>) -> ApiResult {
+    let api_key = llm_probe_api_key(input.api_key.as_deref());
+    let prompt_version = match input
+        .prompt_version
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => value,
+        None => {
+            load_settings(state.service.store())
+                .await?
+                .llm_prompt_version
+        }
+    };
+    let config = LlmConfig {
+        base_url: input.base_url,
+        api_key,
+        model: input.model,
+        prompt_version,
+        reasoning_effort: parse_reasoning_effort(input.reasoning_effort.as_deref())?,
+    };
+    ok(state.service.test_llm(config).await?)
 }
 
 async fn list_llm_models(
     State(state): State<AppState>,
-    Json(config): Json<LlmDiscoveryConfig>,
+    Json(input): Json<LlmModelsInput>,
 ) -> ApiResult {
+    // 只做校验：列表请求本身不带思考程度，传了就照同一套规则判合法。
+    parse_reasoning_effort(input.reasoning_effort.as_deref())?;
+    let api_key = llm_probe_api_key(input.api_key.as_deref());
+    let config = LlmDiscoveryConfig {
+        base_url: input.base_url,
+        api_key,
+    };
     ok(state.service.list_llm_models(config).await?)
+}
+
+async fn test_proxy(State(state): State<AppState>, Json(input): Json<ProxyTestInput>) -> ApiResult {
+    ok(state.service.test_proxy(input.proxy_port).await?)
 }
 
 async fn list_live_status(State(state): State<AppState>) -> ApiResult {
@@ -639,6 +1206,7 @@ async fn fan_history(
 }
 
 async fn refresh_streamer_fans(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    require_streamer_youtube_enabled(&state, id).await?;
     ok(state.service.refresh_streamer_fans(id).await?)
 }
 
@@ -723,6 +1291,25 @@ async fn list_live_revenue_summaries(
     ok(state
         .service
         .list_live_revenue_summaries(windows, query.streamer_id)
+        .await?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveOnlineSamplesQuery {
+    after_id: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn list_live_online_samples(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<LiveOnlineSamplesQuery>,
+) -> ApiResult {
+    ok(state
+        .service
+        .store()
+        .list_live_online_samples(id, query.after_id.unwrap_or(0), query.limit.unwrap_or(500))
         .await?)
 }
 
@@ -860,9 +1447,13 @@ fn changed_setting_values(
     changed!("notifications_enabled", notifications_enabled);
     changed!("live_stats_enabled", live_stats_enabled);
     changed!("fertility_enabled", fertility_enabled);
+    changed!("youtube_enabled", youtube_enabled);
     changed!("llm_base_url", llm_base_url);
     changed!("llm_model", llm_model);
     changed!("llm_prompt_version", llm_prompt_version);
+    // 下面三项由 docs/38 引入：不加进来 PUT /api/settings 就会静默丢弃它们。
+    changed!("llm_reasoning_effort", llm_reasoning_effort);
+    changed!("llm_parallelism", llm_parallelism);
     changed!("proxy_port", proxy_port);
     Ok(values)
 }
@@ -1024,23 +1615,16 @@ struct LlmSecretResponse {
 }
 
 async fn get_llm_secret(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let response = if let Some(persisted) =
-        load_persisted_llm_secret(state.service.store(), &state.secret_vault).await?
-    {
-        ok(LlmSecretResponse {
-            configured: true,
-            revision: persisted.revision,
-            api_key: None,
-            bound_base_url: persisted.bound_base_url,
-        })?
-    } else {
-        ok(LlmSecretResponse {
-            configured: state.service.llm_api_key().await.is_some(),
-            revision: 0,
-            api_key: None,
-            bound_base_url: None,
-        })?
-    };
+    let status = llm_secret_status(state.service.store(), &state.secret_vault).await?;
+    // 历史上可能只有环境变量注入的密钥、没有持久化记录；
+    // 这里保持改造前的语义：运行时有没有 key 也要算进 configured。
+    let configured = status.configured || state.service.llm_api_key().await.is_some();
+    let response = ok(LlmSecretResponse {
+        configured,
+        revision: status.revision,
+        api_key: None,
+        bound_base_url: status.bound_base_url,
+    })?;
     Ok((
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -1086,6 +1670,7 @@ async fn put_llm_secret(
         bound_base_url.as_deref(),
     )
     .await?;
+    // 运行时单密钥槽：分析循环、探测与 URL 绑定都读它。
     state
         .service
         .update_bound_llm_api_key(api_key.to_owned(), persisted.bound_base_url.clone())
@@ -1093,15 +1678,19 @@ async fn put_llm_secret(
     // Re-emit the same revision when the value is unchanged. This makes a
     // retry repair a previous failure after the secret row was persisted but
     // its sync notification was not.
+    let entity_id = "llm_api_key";
     state
         .service
         .store()
         .append_sync_change(
             "server_secret",
-            "llm_api_key",
+            entity_id,
             "upsert",
             persisted.revision,
-            Some(json!({"id": "llm_api_key", "configured": true})),
+            Some(json!({
+                "id": entity_id,
+                "configured": true
+            })),
         )
         .await?;
     ok(LlmSecretResponse {
@@ -1110,6 +1699,317 @@ async fn put_llm_secret(
         api_key: None,
         bound_base_url: persisted.bound_base_url,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YoutubeApiKeyInput {
+    api_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YoutubeWebSessionInput {
+    cookie: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct YoutubeSecretsView {
+    api_key: YoutubeSecretStatus,
+    oauth: YouTubeOAuthStatus,
+    web_session: YoutubeSecretStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+}
+
+async fn youtube_secrets_view(state: &AppState) -> Result<YoutubeSecretsView, ApiError> {
+    let oauth = youtube_runtime()
+        .oauth_status(state.service.store(), &state.secret_vault)
+        .await?;
+    let last_error = oauth.last_error.clone();
+    Ok(YoutubeSecretsView {
+        api_key: youtube_api_key_status(state.service.store(), &state.secret_vault).await?,
+        oauth,
+        web_session: youtube_web_session_status(state.service.store(), &state.secret_vault).await?,
+        last_error,
+    })
+}
+
+async fn get_youtube_secrets(State(state): State<AppState>) -> Result<Response, ApiError> {
+    require_youtube_enabled(&state).await?;
+    let response = ok(youtube_secrets_view(&state).await?)?;
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        response,
+    )
+        .into_response())
+}
+
+async fn put_youtube_api_key(
+    State(state): State<AppState>,
+    Json(input): Json<YoutubeApiKeyInput>,
+) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let api_key = input.api_key.trim();
+    if api_key.is_empty() || api_key.chars().count() > 4096 {
+        return Err(ApiError::from(AppError::validation(
+            "YouTube API Key 长度必须在 1 到 4096 字符之间",
+        )));
+    }
+    if api_key.chars().any(char::is_control) {
+        return Err(ApiError::from(AppError::validation(
+            "YouTube API Key 不能包含控制字符",
+        )));
+    }
+    let persisted =
+        save_persisted_youtube_api_key(state.service.store(), &state.secret_vault, api_key).await?;
+    if let Err(error) = sync_runtime_secrets_from_vault(&state).await {
+        tracing::warn!(
+            code = error.code(),
+            "保存 YouTube API Key 后同步运行时凭据失败"
+        );
+    }
+    state
+        .service
+        .store()
+        .append_sync_change(
+            "server_secret",
+            "youtube_api_key",
+            "upsert",
+            persisted.revision,
+            Some(json!({"id": "youtube_api_key", "configured": true})),
+        )
+        .await?;
+    ok(youtube_api_key_status(state.service.store(), &state.secret_vault).await?)
+}
+
+async fn delete_youtube_api_key(State(state): State<AppState>) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let previous_revision =
+        match youtube_api_key_status(state.service.store(), &state.secret_vault).await {
+            Ok(status) => status.revision,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "读取损坏的 YouTube API Key 状态失败；仍允许清除"
+                );
+                0
+            }
+        };
+    let deleted = clear_persisted_youtube_api_key(state.service.store()).await?;
+    if let Err(error) = sync_runtime_secrets_from_vault(&state).await {
+        tracing::warn!(
+            code = error.code(),
+            "清除 YouTube API Key 后同步运行时凭据失败"
+        );
+    }
+    state
+        .service
+        .store()
+        .append_sync_change(
+            "server_secret",
+            "youtube_api_key",
+            "delete",
+            previous_revision.saturating_add(1).max(1),
+            Some(json!({"id": "youtube_api_key", "configured": false})),
+        )
+        .await?;
+    ok(json!({"deleted": deleted, "configured": false}))
+}
+
+async fn start_youtube_oauth(State(state): State<AppState>) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    ok(youtube_runtime().start_oauth().await?)
+}
+
+#[derive(Deserialize)]
+struct YoutubeOAuthCompleteInput {
+    code: String,
+    state: String,
+}
+
+async fn complete_youtube_oauth(
+    State(state): State<AppState>,
+    Json(input): Json<YoutubeOAuthCompleteInput>,
+) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let code = input.code.trim();
+    let oauth_state = input.state.trim();
+    if code.is_empty() || oauth_state.is_empty() {
+        return Err(ApiError::from(AppError::validation(
+            "YouTube OAuth code 和 state 不能为空",
+        )));
+    }
+    let result = youtube_runtime()
+        .complete_oauth(
+            state.service.store(),
+            &state.secret_vault,
+            code,
+            oauth_state,
+        )
+        .await;
+    match result {
+        Ok(status) => {
+            if let Err(sync_error) = sync_runtime_secrets_from_vault(&state).await {
+                tracing::warn!(
+                    code = sync_error.code(),
+                    "YouTube OAuth 完成后同步运行时凭据失败"
+                );
+            }
+            ok(status)
+        }
+        Err(error) => {
+            // Even a failed exchange can leave an expired or insufficiently
+            // scoped token in the runtime; re-project the vault fail-closed.
+            if let Err(sync_error) = sync_runtime_secrets_from_vault(&state).await {
+                tracing::warn!(%sync_error, "YouTube OAuth 失败后同步运行时凭据失败");
+            }
+            Err(error.into())
+        }
+    }
+}
+
+async fn refresh_youtube_oauth(State(state): State<AppState>) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let result = youtube_runtime()
+        .refresh_oauth(state.service.store(), &state.secret_vault)
+        .await;
+    match result {
+        Ok(status) => {
+            if let Err(sync_error) = sync_runtime_secrets_from_vault(&state).await {
+                tracing::warn!(
+                    code = sync_error.code(),
+                    "YouTube OAuth 刷新后同步运行时凭据失败"
+                );
+            }
+            ok(status)
+        }
+        Err(error) => {
+            if let Err(sync_error) = sync_runtime_secrets_from_vault(&state).await {
+                tracing::warn!(%sync_error, "YouTube OAuth 刷新失败后同步运行时凭据失败");
+            }
+            Err(error.into())
+        }
+    }
+}
+
+async fn logout_youtube_oauth(State(state): State<AppState>) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let status = youtube_runtime()
+        .logout(state.service.store(), &state.secret_vault)
+        .await?;
+    if let Err(error) = sync_runtime_secrets_from_vault(&state).await {
+        tracing::warn!(
+            code = error.code(),
+            "YouTube OAuth 登出后同步运行时凭据失败"
+        );
+    }
+    ok(status)
+}
+
+async fn get_youtube_session(State(state): State<AppState>) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    ok(youtube_web_session_status(state.service.store(), &state.secret_vault).await?)
+}
+
+async fn put_youtube_session(
+    State(state): State<AppState>,
+    Json(input): Json<YoutubeWebSessionInput>,
+) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let cookie = input.cookie.trim();
+    if cookie.is_empty() || cookie.chars().count() > 16_384 {
+        return Err(ApiError::from(AppError::validation(
+            "YouTube 网页会话长度必须在 1 到 16384 字符之间",
+        )));
+    }
+    if cookie
+        .chars()
+        .any(|value| value.is_control() && value != '\t')
+    {
+        return Err(ApiError::from(AppError::validation(
+            "YouTube 网页会话不能包含控制字符",
+        )));
+    }
+    let persisted =
+        save_persisted_youtube_web_session(state.service.store(), &state.secret_vault, cookie)
+            .await?;
+    if let Err(error) = sync_runtime_secrets_from_vault(&state).await {
+        tracing::warn!(
+            code = error.code(),
+            "保存 YouTube 网页会话后同步运行时凭据失败"
+        );
+    }
+    state
+        .service
+        .store()
+        .append_sync_change(
+            "server_secret",
+            "youtube_web_session",
+            "upsert",
+            persisted.revision,
+            Some(json!({"id": "youtube_web_session", "configured": true})),
+        )
+        .await?;
+    ok(youtube_web_session_status(state.service.store(), &state.secret_vault).await?)
+}
+
+async fn delete_youtube_session(State(state): State<AppState>) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let previous_revision =
+        match youtube_web_session_status(state.service.store(), &state.secret_vault).await {
+            Ok(status) => status.revision,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "读取损坏的 YouTube 网页会话状态失败；仍允许清除"
+                );
+                0
+            }
+        };
+    let deleted = clear_persisted_youtube_web_session(state.service.store()).await?;
+    if let Err(error) = sync_runtime_secrets_from_vault(&state).await {
+        tracing::warn!(
+            code = error.code(),
+            "清除 YouTube 网页会话后同步运行时凭据失败"
+        );
+    }
+    state
+        .service
+        .store()
+        .append_sync_change(
+            "server_secret",
+            "youtube_web_session",
+            "delete",
+            previous_revision.saturating_add(1).max(1),
+            Some(json!({"id": "youtube_web_session", "configured": false})),
+        )
+        .await?;
+    ok(json!({"deleted": deleted, "configured": false}))
+}
+
+async fn start_youtube_session(State(state): State<AppState>) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    ok(json!({
+        "started": false,
+        "mode": "manual",
+        "loginUrl": "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F",
+        "importEndpoint": "/api/youtube/session",
+        "note": "服务端无法安全捕获浏览器 Cookie；请在受控浏览器登录后，将会话 Cookie 通过 importEndpoint 导入。"
+    }))
+}
+
+async fn get_youtube_status(State(state): State<AppState>) -> ApiResult {
+    require_youtube_enabled(&state).await?;
+    let secrets = youtube_secrets_view(&state).await?;
+    ok(json!({
+        "enabled": true,
+        "secrets": secrets
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1947,6 +2847,26 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod protocol_tests {
+    #[test]
+    fn shared_refresh_errors_keep_the_original_http_classification() {
+        use axum::http::StatusCode;
+        use oshical_core::AppError;
+        for (code, status) in [
+            ("VALIDATION_ERROR", StatusCode::BAD_REQUEST),
+            ("NOT_FOUND", StatusCode::NOT_FOUND),
+            ("DATABASE_ERROR", StatusCode::INTERNAL_SERVER_ERROR),
+            ("NETWORK_ERROR", StatusCode::BAD_GATEWAY),
+            ("NOT_CONFIGURED", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let error = super::ApiError::from(AppError::Shared {
+                code,
+                message: "shared fixture".to_owned(),
+            });
+            assert_eq!(error.status, status);
+            assert_eq!(error.code, code);
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -2136,6 +3056,58 @@ mod protocol_tests {
         });
         assert!(forward_hub_message(false, &message));
         assert!(forward_hub_message(true, &message));
+    }
+
+    #[test]
+    fn youtube_subscription_defaults_do_not_enable_live_stats() {
+        let mut payload = json!({});
+        apply_youtube_subscription_defaults(payload.as_object_mut().unwrap());
+        assert_eq!(payload["scheduleEnabled"], true);
+        assert_eq!(payload["liveNotifyEnabled"], true);
+        assert_eq!(payload["liveStatsEnabled"], false);
+    }
+
+    #[test]
+    fn youtube_error_prefix_keeps_exact_code_and_specific_status() {
+        let cases = [
+            ("YOUTUBE_API_KEY_INVALID", StatusCode::BAD_REQUEST),
+            ("YOUTUBE_BAD_REQUEST", StatusCode::BAD_REQUEST),
+            ("YOUTUBE_COMMUNITY_FORMAT", StatusCode::BAD_GATEWAY),
+            ("YOUTUBE_FEATURE_DISABLED", StatusCode::FORBIDDEN),
+            ("YOUTUBE_FORBIDDEN", StatusCode::FORBIDDEN),
+            ("YOUTUBE_INVALID_INPUT", StatusCode::BAD_REQUEST),
+            ("YOUTUBE_LIVE_FORMAT", StatusCode::BAD_GATEWAY),
+            ("YOUTUBE_NETWORK", StatusCode::BAD_GATEWAY),
+            ("YOUTUBE_NON_JSON", StatusCode::BAD_GATEWAY),
+            ("YOUTUBE_NOT_CONFIGURED", StatusCode::SERVICE_UNAVAILABLE),
+            ("YOUTUBE_NOT_FOUND", StatusCode::NOT_FOUND),
+            ("YOUTUBE_OAUTH_ACCESS_DENIED", StatusCode::FORBIDDEN),
+            ("YOUTUBE_OAUTH_BAD_RESPONSE", StatusCode::BAD_GATEWAY),
+            ("YOUTUBE_OAUTH_BUSY", StatusCode::TOO_MANY_REQUESTS),
+            ("YOUTUBE_OAUTH_EXCHANGE_FAILED", StatusCode::BAD_GATEWAY),
+            (
+                "YOUTUBE_OAUTH_REFRESH_TOKEN_MISSING",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("YOUTUBE_OAUTH_STATE_INVALID", StatusCode::BAD_REQUEST),
+            ("YOUTUBE_QUOTA_EXCEEDED", StatusCode::TOO_MANY_REQUESTS),
+            ("YOUTUBE_RATE_LIMITED", StatusCode::TOO_MANY_REQUESTS),
+            ("YOUTUBE_RESPONSE_SIZE", StatusCode::BAD_GATEWAY),
+            ("YOUTUBE_STORAGE_ERROR", StatusCode::INTERNAL_SERVER_ERROR),
+            ("YOUTUBE_SUBSCRIBER_COUNT_MISSING", StatusCode::BAD_GATEWAY),
+            ("YOUTUBE_UNAUTHORIZED", StatusCode::UNAUTHORIZED),
+            ("YOUTUBE_UPSTREAM_ERROR", StatusCode::BAD_GATEWAY),
+            ("YOUTUBE_HTTP_404", StatusCode::NOT_FOUND),
+            ("YOUTUBE_HTTP_429", StatusCode::TOO_MANY_REQUESTS),
+        ];
+        for (code, expected_status) in cases {
+            let error = ApiError::from(AppError::External {
+                code: code.to_owned(),
+                message: "fixture".to_owned(),
+            });
+            assert_eq!(error.code, code);
+            assert_eq!(error.status, expected_status);
+        }
     }
 
     #[test]

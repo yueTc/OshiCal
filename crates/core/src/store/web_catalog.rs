@@ -938,7 +938,7 @@ impl SqliteStore {
     ///
     /// 同一事务内还会写离线幂等回执 `web_mutation_receipts`（`mutation` 给出时），
     /// 保证客户端重放同一次 `mutationId` 拿到同一份结果。
-    pub async fn add_subscription(
+    pub async fn add_user_subscription(
         &self,
         user_id: i64,
         streamer_id: i64,
@@ -1035,7 +1035,7 @@ impl SqliteStore {
     ///   仅作为读值由 JOIN 提供。
     ///
     /// 偏好与库中取值完全一致时不写变更、不提权、不写审计，直接返回当前视图（幂等）。
-    pub async fn update_subscription(
+    pub async fn update_user_subscription(
         &self,
         user_id: i64,
         streamer_id: i64,
@@ -1526,7 +1526,7 @@ mod tests {
             .await
             .expect("写入草稿应成功");
         let err = store
-            .add_subscription(user_id, streamer_id, &user_actor, &key, None)
+            .add_user_subscription(user_id, streamer_id, &user_actor, &key, None)
             .await
             .expect_err("草稿状态下不应允许订阅");
         match err {
@@ -1544,7 +1544,7 @@ mod tests {
             .await
             .expect("上架应成功");
         let (view, changed) = store
-            .add_subscription(user_id, streamer_id, &user_actor, &key, None)
+            .add_user_subscription(user_id, streamer_id, &user_actor, &key, None)
             .await
             .expect("上架后订阅应成功");
         assert!(changed);
@@ -1553,7 +1553,7 @@ mod tests {
         assert_eq!(view.catalog_status, CATALOG_LISTED);
 
         let (_, changed_again) = store
-            .add_subscription(user_id, streamer_id, &user_actor, &key, None)
+            .add_user_subscription(user_id, streamer_id, &user_actor, &key, None)
             .await
             .expect("重复订阅应幂等");
         assert!(!changed_again);
@@ -1684,11 +1684,11 @@ mod tests {
         }
         // A 订阅主播A，B 订阅主播B：两人各自产生一条 user_id 专属的订阅变更。
         store
-            .add_subscription(user_a, streamer_a, &actor_a, &key, None)
+            .add_user_subscription(user_a, streamer_a, &actor_a, &key, None)
             .await
             .expect("A 订阅应成功");
         store
-            .add_subscription(user_b, streamer_b, &actor_b, &key, None)
+            .add_user_subscription(user_b, streamer_b, &actor_b, &key, None)
             .await
             .expect("B 订阅应成功");
 
@@ -1799,13 +1799,13 @@ mod tests {
             .await
             .expect("上架应成功");
         let (view, _) = store
-            .add_subscription(user_id, streamer_id, &user_actor, &key, None)
+            .add_user_subscription(user_id, streamer_id, &user_actor, &key, None)
             .await
             .expect("订阅应成功");
 
         // revision 不一致必须报冲突。
         let conflict = store
-            .update_subscription(
+            .update_user_subscription(
                 user_id,
                 streamer_id,
                 &SubscriptionPatch {
@@ -1824,7 +1824,7 @@ mod tests {
         }
 
         let updated = store
-            .update_subscription(
+            .update_user_subscription(
                 user_id,
                 streamer_id,
                 &SubscriptionPatch {

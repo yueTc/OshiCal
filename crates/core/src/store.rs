@@ -1,15 +1,17 @@
 mod import;
+mod live_broadcasts;
+mod live_samples;
 pub use import::{
     ImportConflict, ImportPreview, ImportReport, MigrationApplyOutcome, ServerSnapshot,
     SERVER_SNAPSHOT_SCHEMA_VERSION,
 };
+pub use live_broadcasts::LiveBroadcast;
 mod sync;
 mod sync_feed;
 use sync_feed::SyncActor;
 pub use sync_feed::{SyncPrunePolicy, SYNC_SCHEMA_VERSION};
 
 // 多用户网页端的存储层：用户与会话、目录与订阅、申请与审计、公告与反馈、事务共享写。
-// 这些模块只由 `initialize` 挂载一次，方法全部实现为 `impl SqliteStore`。
 mod web_applications;
 mod web_audit;
 mod web_auth;
@@ -35,14 +37,13 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AddSubscription, ClientSyncState, DynamicPost, FanSnapshot, HealthState, LinkedAccount,
     LiveRevenueSummary, LiveSession, LiveSessionStats, LiveSnapshot, LiveStatus, NewSchedule,
-    NewWeeklyScheduleRule, RevenueWindows, Schedule, SourceSuppression, Streamer, SyncMutation,
-    UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
+    NewWeeklyScheduleRule, Platform, RevenueWindows, Schedule, SourceSuppression, Streamer,
+    SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
 };
 use crate::settings::SETTING_KEYS;
 
 /// 断流重开的合并窗口：同一房间在这个间隔内重新开播，算作同一场直播的一段，而不是新的一场。
-/// 观测到的真实断流重开间隔在 45 秒到 3 分钟量级，留 10 分钟余量。
-const LIVE_SESSION_MERGE_MINUTES: i64 = 10;
+const LIVE_SESSION_MERGE_MINUTES: i64 = live_broadcasts::LIVE_RECONNECT_MINUTES;
 
 pub(crate) struct LiveRevenueEvent {
     pub command: &'static str,
@@ -75,9 +76,13 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS streamers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL DEFAULT 'bilibili',
     mid TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
     avatar_url TEXT NOT NULL DEFAULT '',
+    handle TEXT,
+    profile_url TEXT,
+    uploads_playlist_id TEXT,
     room_id TEXT,
     live_url TEXT,
     schedule_enabled INTEGER NOT NULL DEFAULT 1,
@@ -90,6 +95,7 @@ CREATE TABLE IF NOT EXISTS streamers (
     live_is_live INTEGER NOT NULL DEFAULT 0,
     live_title TEXT,
     live_cover TEXT,
+    live_video_id TEXT,
     live_started_at TEXT,
     live_checked_at TEXT,
     sort_order INTEGER NOT NULL DEFAULT 0,
@@ -98,6 +104,21 @@ CREATE TABLE IF NOT EXISTS streamers (
     revision INTEGER NOT NULL DEFAULT 1,
     live_revision INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS live_broadcasts (
+    id TEXT PRIMARY KEY,
+    streamer_id INTEGER NOT NULL REFERENCES streamers(id) ON DELETE CASCADE,
+    room_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    last_segment_started_at TEXT,
+    last_seen_at TEXT NOT NULL,
+    offline_since TEXT,
+    schedule_id INTEGER REFERENCES schedules(id) ON DELETE SET NULL,
+    schedule_decided INTEGER NOT NULL DEFAULT 0,
+    segment_count INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_live_broadcasts_streamer ON live_broadcasts(streamer_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_live_broadcasts_schedule ON live_broadcasts(schedule_id) WHERE schedule_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS fan_snapshots (
     streamer_id INTEGER NOT NULL REFERENCES streamers(id) ON DELETE CASCADE,
@@ -134,6 +155,8 @@ CREATE TABLE IF NOT EXISTS live_sessions (
     gift_count INTEGER NOT NULL DEFAULT 0,
     super_chat_count INTEGER NOT NULL DEFAULT 0,
     guard_count INTEGER NOT NULL DEFAULT 0,
+    membership_count INTEGER,
+    youtube_stats_available INTEGER,
     reconnect_count INTEGER NOT NULL DEFAULT 0,
     segment_count INTEGER NOT NULL DEFAULT 1,
     last_segment_started_at TEXT NOT NULL DEFAULT '',
@@ -150,6 +173,41 @@ ON live_sessions(streamer_id, started_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_live_sessions_room_started
 ON live_sessions(room_id, started_at DESC);
+-- Independent history: never embedded in repeated sync payloads.
+CREATE TABLE IF NOT EXISTS live_online_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+    sampled_at TEXT NOT NULL,
+    observed_at TEXT,
+    high_energy_count INTEGER CHECK (high_energy_count >= 0),
+    collector_state TEXT NOT NULL,
+    CHECK ((observed_at IS NULL) = (high_energy_count IS NULL)),
+    UNIQUE(session_id, sampled_at)
+);
+CREATE INDEX IF NOT EXISTS idx_live_online_samples_session_id
+ON live_online_samples(session_id, id);
+
+-- One row per observed YouTube chat message. Counters and distinct interactive
+-- users are reconstructed from this table so a collector restart cannot replay
+-- previously counted messages. Super Chat remains in live_super_chat_events.
+CREATE TABLE IF NOT EXISTS live_youtube_chat_events (
+    session_id INTEGER NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    live_chat_id TEXT,
+    published_at TEXT,
+    author_channel_id TEXT,
+    has_display_message INTEGER NOT NULL DEFAULT 0 CHECK (has_display_message IN (0, 1)),
+    has_membership_event INTEGER NOT NULL DEFAULT 0 CHECK (has_membership_event IN (0, 1)),
+    has_monetary_event INTEGER NOT NULL DEFAULT 0 CHECK (has_monetary_event IN (0, 1)),
+    captured_at TEXT NOT NULL,
+    PRIMARY KEY(session_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_live_youtube_chat_events_session_captured
+ON live_youtube_chat_events(session_id, captured_at, message_id);
+
+CREATE INDEX IF NOT EXISTS idx_live_youtube_chat_events_session_author
+ON live_youtube_chat_events(session_id, author_channel_id);
 
 CREATE TABLE IF NOT EXISTS live_revenue_events (
     id INTEGER PRIMARY KEY,
@@ -204,9 +262,12 @@ WHERE command IN ('GUARD_BUY', 'USER_TOAST_MSG', 'USER_TOAST_MSG_V2');
 CREATE TABLE IF NOT EXISTS linked_accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     streamer_id INTEGER NOT NULL REFERENCES streamers(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL DEFAULT 'bilibili',
     mid TEXT NOT NULL,
     name TEXT NOT NULL,
     avatar_url TEXT NOT NULL DEFAULT '',
+    handle TEXT,
+    profile_url TEXT,
     created_at TEXT NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1,
     UNIQUE(streamer_id, mid)
@@ -222,7 +283,6 @@ CREATE TABLE IF NOT EXISTS dynamic_posts (
     source_url TEXT NOT NULL,
     raw_kind TEXT NOT NULL,
     reserve_json TEXT,
-    processing_json TEXT,
     fetched_at TEXT NOT NULL
 );
 
@@ -255,6 +315,18 @@ CREATE TABLE IF NOT EXISTS text_analyses (
     result_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS post_analyses (
+    cache_key TEXT PRIMARY KEY,
+    post_id TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_post_analyses_post ON post_analyses(post_id);
 
 CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -325,6 +397,7 @@ CREATE TABLE IF NOT EXISTS weekly_schedule_exceptions (
 CREATE TABLE IF NOT EXISTS schedule_sources (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     schedule_id INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL DEFAULT 'bilibili',
     source_kind TEXT NOT NULL,
     source_post_id TEXT,
     source_image_url TEXT,
@@ -339,6 +412,7 @@ CREATE TABLE IF NOT EXISTS schedule_sources (
 CREATE TABLE IF NOT EXISTS source_suppressions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     streamer_id INTEGER NOT NULL REFERENCES streamers(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL DEFAULT 'bilibili',
     source_post_id TEXT NOT NULL,
     source_fingerprint TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -393,6 +467,21 @@ CREATE TABLE IF NOT EXISTS event_journal (
 CREATE INDEX IF NOT EXISTS idx_event_journal_type ON event_journal(type, seq);
 "#;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct YouTubeChatEventState {
+    pub danmaku_count: u64,
+    pub membership_count: u64,
+    pub interactive_user_count: u64,
+    pub super_chat_count: u64,
+    pub paid_user_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct YouTubeChatEventRecord {
+    pub inserted: bool,
+    pub new_interactive_user: bool,
+}
+
 #[derive(Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
@@ -409,9 +498,13 @@ pub struct FertilityCache {
 #[derive(Debug, sqlx::FromRow)]
 struct StreamerRow {
     id: i64,
+    platform: String,
     mid: String,
     name: String,
     avatar_url: String,
+    handle: Option<String>,
+    profile_url: Option<String>,
+    uploads_playlist_id: Option<String>,
     room_id: Option<String>,
     live_url: Option<String>,
     schedule_enabled: i64,
@@ -424,6 +517,7 @@ struct StreamerRow {
     live_is_live: i64,
     live_title: Option<String>,
     live_cover: Option<String>,
+    live_video_id: Option<String>,
     live_started_at: Option<String>,
     live_checked_at: Option<String>,
     sort_order: i64,
@@ -435,9 +529,12 @@ struct StreamerRow {
 struct LinkedAccountRow {
     id: i64,
     streamer_id: i64,
+    platform: String,
     mid: String,
     name: String,
     avatar_url: String,
+    handle: Option<String>,
+    profile_url: Option<String>,
     revision: i64,
     created_at: String,
 }
@@ -494,7 +591,10 @@ struct WeeklyScheduleRuleRow {
 
 #[derive(Debug, sqlx::FromRow)]
 struct LiveStatusRow {
+    live_schedule_id: Option<i64>,
+    live_schedule_known: i64,
     streamer_id: i64,
+    platform: String,
     mid: String,
     streamer_name: String,
     avatar_url: String,
@@ -502,6 +602,7 @@ struct LiveStatusRow {
     live_title: Option<String>,
     live_cover: Option<String>,
     live_url: Option<String>,
+    live_video_id: Option<String>,
     live_checked_at: Option<String>,
     live_started_at: Option<String>,
     live_notify_enabled: i64,
@@ -510,6 +611,7 @@ struct LiveStatusRow {
 
 #[derive(Debug, sqlx::FromRow)]
 struct LiveSessionRow {
+    schedule_id: Option<i64>,
     id: i64,
     streamer_id: i64,
     streamer_name: String,
@@ -534,6 +636,8 @@ struct LiveSessionRow {
     gift_count: i64,
     super_chat_count: i64,
     guard_count: i64,
+    membership_count: Option<i64>,
+    youtube_stats_available: Option<i64>,
     reconnect_count: i64,
     segment_count: i64,
     data_quality: String,
@@ -542,6 +646,7 @@ struct LiveSessionRow {
     updated_at: String,
     revision: i64,
 }
+
 #[derive(Debug, sqlx::FromRow)]
 struct LiveRevenueStreamerRow {
     id: i64,
@@ -597,6 +702,7 @@ impl SqliteStore {
             .max_connections(5)
             .connect_with(options)
             .await?;
+        backup_before_youtube_schema_migration(&pool, path).await?;
         Self::initialize(pool).await
     }
 
@@ -614,16 +720,71 @@ impl SqliteStore {
     async fn initialize(pool: SqlitePool) -> AppResult<Self> {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
-        let post_columns = sqlx::query("PRAGMA table_info(dynamic_posts)")
-            .fetch_all(&mut *tx)
-            .await?;
-        if !post_columns
-            .iter()
-            .any(|row| row.get::<String, _>("name") == "processing_json")
-        {
-            sqlx::query("ALTER TABLE dynamic_posts ADD COLUMN processing_json TEXT")
-                .execute(&mut *tx)
-                .await?;
+        sync_feed::initialize_sync_feed(&mut tx).await?;
+        crate::web::schema::initialize_web(&mut tx).await?;
+        for (table, column, definition) in [
+            ("streamers", "live_schedule_id", "ALTER TABLE streamers ADD COLUMN live_schedule_id INTEGER"),
+            (
+                "streamers",
+                "live_schedule_known",
+                "ALTER TABLE streamers ADD COLUMN live_schedule_known INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("live_sessions", "schedule_id", "ALTER TABLE live_sessions ADD COLUMN schedule_id INTEGER REFERENCES schedules(id) ON DELETE SET NULL"),
+            (
+                "streamers",
+                "platform",
+                "ALTER TABLE streamers ADD COLUMN platform TEXT NOT NULL DEFAULT 'bilibili'",
+            ),
+            (
+                "streamers",
+                "handle",
+                "ALTER TABLE streamers ADD COLUMN handle TEXT",
+            ),
+            (
+                "streamers",
+                "profile_url",
+                "ALTER TABLE streamers ADD COLUMN profile_url TEXT",
+            ),
+            (
+                "streamers",
+                "uploads_playlist_id",
+                "ALTER TABLE streamers ADD COLUMN uploads_playlist_id TEXT",
+            ),
+            (
+                "streamers",
+                "live_video_id",
+                "ALTER TABLE streamers ADD COLUMN live_video_id TEXT",
+            ),
+            (
+                "linked_accounts",
+                "platform",
+                "ALTER TABLE linked_accounts ADD COLUMN platform TEXT NOT NULL DEFAULT 'bilibili'",
+            ),
+            (
+                "linked_accounts",
+                "handle",
+                "ALTER TABLE linked_accounts ADD COLUMN handle TEXT",
+            ),
+            (
+                "linked_accounts",
+                "profile_url",
+                "ALTER TABLE linked_accounts ADD COLUMN profile_url TEXT",
+            ),
+            (
+                "schedule_sources",
+                "platform",
+                "ALTER TABLE schedule_sources ADD COLUMN platform TEXT NOT NULL DEFAULT 'bilibili'",
+            ),
+            (
+                "source_suppressions",
+                "platform",
+                "ALTER TABLE source_suppressions ADD COLUMN platform TEXT NOT NULL DEFAULT 'bilibili'",
+            ),
+        ] {
+            let columns = sqlx::query(&format!("PRAGMA table_info({table})")).fetch_all(&mut *tx).await?;
+            if !columns.iter().any(|row| row.get::<String, _>("name") == column) {
+                sqlx::query(definition).execute(&mut *tx).await?;
+            }
         }
         let revenue_columns = sqlx::query("PRAGMA table_info(live_revenue_events)")
             .fetch_all(&mut *tx)
@@ -645,8 +806,21 @@ impl SqliteStore {
                 sqlx::query(&sql).execute(&mut *tx).await?;
             }
         }
-        sync_feed::initialize_sync_feed(&mut tx).await?;
-        crate::web::schema::initialize_web(&mut tx).await?;
+        // Intermediate beta builds could already have nullable platform columns.
+        // Backfill only missing values; explicit bilibili/youtube values are preserved.
+        for table in [
+            "streamers",
+            "linked_accounts",
+            "schedule_sources",
+            "source_suppressions",
+        ] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET platform = 'bilibili'
+                 WHERE platform IS NULL OR TRIM(platform) = ''"
+            ))
+            .execute(&mut *tx)
+            .await?;
+        }
         let columns = sqlx::query("PRAGMA table_info(sync_queue)")
             .fetch_all(&mut *tx)
             .await?;
@@ -807,9 +981,10 @@ impl SqliteStore {
 
     pub async fn list_streamers(&self) -> AppResult<Vec<Streamer>> {
         let rows = sqlx::query_as::<_, StreamerRow>(
-            "SELECT id, mid, name, avatar_url, room_id, live_url, schedule_enabled, live_notify_enabled, live_stats_enabled, fans,
+            "SELECT id, platform, mid, name, avatar_url, handle, profile_url, uploads_playlist_id,
+                    room_id, live_url, schedule_enabled, live_notify_enabled, live_stats_enabled, fans,
                     aliases_json, last_error, last_refresh_at, live_is_live, live_title, live_cover,
-                    live_started_at, live_checked_at, sort_order, created_at, revision
+                    live_video_id, live_started_at, live_checked_at, sort_order, created_at, revision
              FROM streamers ORDER BY sort_order, name COLLATE NOCASE, id",
         )
         .fetch_all(&self.pool)
@@ -819,9 +994,10 @@ impl SqliteStore {
 
     pub async fn get_streamer(&self, id: i64) -> AppResult<Streamer> {
         let row = sqlx::query_as::<_, StreamerRow>(
-            "SELECT id, mid, name, avatar_url, room_id, live_url, schedule_enabled, live_notify_enabled, live_stats_enabled, fans,
+            "SELECT id, platform, mid, name, avatar_url, handle, profile_url, uploads_playlist_id,
+                    room_id, live_url, schedule_enabled, live_notify_enabled, live_stats_enabled, fans,
                     aliases_json, last_error, last_refresh_at, live_is_live, live_title, live_cover,
-                    live_started_at, live_checked_at, sort_order, created_at, revision
+                    live_video_id, live_started_at, live_checked_at, sort_order, created_at, revision
              FROM streamers WHERE id = ?",
         )
         .bind(id)
@@ -836,9 +1012,10 @@ impl SqliteStore {
 
     pub async fn get_streamer_by_mid(&self, mid: &str) -> AppResult<Option<Streamer>> {
         let row = sqlx::query_as::<_, StreamerRow>(
-            "SELECT id, mid, name, avatar_url, room_id, live_url, schedule_enabled, live_notify_enabled, live_stats_enabled, fans,
+            "SELECT id, platform, mid, name, avatar_url, handle, profile_url, uploads_playlist_id,
+                    room_id, live_url, schedule_enabled, live_notify_enabled, live_stats_enabled, fans,
                     aliases_json, last_error, last_refresh_at, live_is_live, live_title, live_cover,
-                    live_started_at, live_checked_at, sort_order, created_at, revision
+                    live_video_id, live_started_at, live_checked_at, sort_order, created_at, revision
              FROM streamers WHERE mid = ?",
         )
         .bind(mid)
@@ -864,7 +1041,7 @@ impl SqliteStore {
 
     async fn map_streamers(&self, rows: Vec<StreamerRow>) -> AppResult<Vec<Streamer>> {
         let link_rows = sqlx::query(
-            "SELECT id, streamer_id, mid, name, avatar_url, revision, created_at
+            "SELECT id, streamer_id, platform, mid, name, avatar_url, handle, profile_url, revision, created_at
              FROM linked_accounts ORDER BY name COLLATE NOCASE",
         )
         .fetch_all(&self.pool)
@@ -879,9 +1056,12 @@ impl SqliteStore {
                 .push(LinkedAccount {
                     id: row.try_get("id")?,
                     streamer_id,
+                    platform: parse_platform(&row.try_get::<String, _>("platform")?)?,
                     mid: row.try_get("mid")?,
                     name: row.try_get("name")?,
                     avatar_url: row.try_get("avatar_url")?,
+                    handle: row.try_get("handle")?,
+                    profile_url: row.try_get("profile_url")?,
                     revision: row.try_get("revision")?,
                     created_at: parse_ts(row.try_get::<String, _>("created_at")?.as_str())?,
                 });
@@ -892,9 +1072,13 @@ impl SqliteStore {
                     .map_err(|_| AppError::validation("主播别名数据损坏"))?;
                 Ok(Streamer {
                     id: row.id,
+                    platform: parse_platform(&row.platform)?,
                     mid: row.mid,
                     name: row.name,
                     avatar_url: row.avatar_url,
+                    handle: row.handle,
+                    profile_url: row.profile_url,
+                    uploads_playlist_id: row.uploads_playlist_id,
                     room_id: row.room_id,
                     live_url: row.live_url,
                     aliases,
@@ -907,6 +1091,7 @@ impl SqliteStore {
                     is_live: row.live_is_live != 0,
                     live_title: row.live_title,
                     live_cover: row.live_cover,
+                    live_video_id: row.live_video_id,
                     live_started_at: parse_opt_ts(row.live_started_at.as_deref())?,
                     live_checked_at: parse_opt_ts(row.live_checked_at.as_deref())?,
                     linked_accounts: by_streamer.remove(&row.id).unwrap_or_default(),
@@ -918,8 +1103,8 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn add_streamer_subscription(&self, input: &AddSubscription) -> AppResult<Streamer> {
-        validate_mid(&input.mid)?;
+    pub async fn add_subscription(&self, input: &AddSubscription) -> AppResult<Streamer> {
+        validate_platform_mid(input.platform, &input.mid)?;
         let name = input
             .name
             .as_deref()
@@ -930,6 +1115,21 @@ impl SqliteStore {
             return Err(AppError::validation("主播昵称不能超过 80 字"));
         }
         let avatar = input.avatar_url.as_deref().unwrap_or_default();
+        let handle = input
+            .handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let profile_url = input
+            .profile_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let uploads_playlist_id = input
+            .uploads_playlist_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         let room_id = input
             .room_id
             .as_deref()
@@ -952,25 +1152,34 @@ impl SqliteStore {
                 .await?;
         sqlx::query(
             "INSERT INTO streamers
-                (mid, name, avatar_url, room_id, live_url, schedule_enabled, live_notify_enabled, live_stats_enabled,
+                (platform, mid, name, avatar_url, handle, profile_url, uploads_playlist_id,
+                 room_id, live_url, schedule_enabled, live_notify_enabled, live_stats_enabled,
                  aliases_json, sort_order, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(mid) DO UPDATE SET
+                platform = excluded.platform,
                 name = excluded.name,
                 avatar_url = CASE
                     WHEN excluded.avatar_url LIKE 'data:image/%' THEN excluded.avatar_url
                     WHEN streamers.avatar_url LIKE 'data:image/%' THEN streamers.avatar_url
                     WHEN excluded.avatar_url <> '' THEN excluded.avatar_url
                     ELSE streamers.avatar_url END,
+                handle = COALESCE(excluded.handle, streamers.handle),
+                profile_url = COALESCE(excluded.profile_url, streamers.profile_url),
+                uploads_playlist_id = COALESCE(excluded.uploads_playlist_id, streamers.uploads_playlist_id),
                 room_id = COALESCE(excluded.room_id, streamers.room_id),
                 live_url = COALESCE(excluded.live_url, streamers.live_url),
                 aliases_json = excluded.aliases_json,
                 updated_at = excluded.updated_at,
                 revision = streamers.revision + 1",
         )
+        .bind(input.platform.as_str())
         .bind(&input.mid)
         .bind(name)
         .bind(avatar)
+        .bind(handle)
+        .bind(profile_url)
+        .bind(uploads_playlist_id)
         .bind(room_id)
         .bind(&live_url)
         .bind(input.schedule_enabled)
@@ -1096,7 +1305,7 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn update_streamer_subscription(
+    pub async fn update_subscription(
         &self,
         id: i64,
         update: &UpdateSubscription,
@@ -1302,34 +1511,75 @@ impl SqliteStore {
         name: &str,
         avatar_url: &str,
     ) -> AppResult<LinkedAccount> {
-        validate_mid(mid)?;
+        self.add_linked_account_for_platform(
+            streamer_id,
+            Platform::Bilibili,
+            mid,
+            name,
+            avatar_url,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_linked_account_for_platform(
+        &self,
+        streamer_id: i64,
+        platform: Platform,
+        mid: &str,
+        name: &str,
+        avatar_url: &str,
+        handle: Option<&str>,
+        profile_url: Option<&str>,
+    ) -> AppResult<LinkedAccount> {
+        validate_platform_mid(platform, mid)?;
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
             return Err(AppError::validation("官号昵称长度必须为 1 到 80 字"));
         }
+        let handle = handle.map(str::trim).filter(|value| !value.is_empty());
+        let profile_url = profile_url.map(str::trim).filter(|value| !value.is_empty());
         let now = Utc::now().to_rfc3339();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let streamer_platform: String =
+            sqlx::query_scalar("SELECT platform FROM streamers WHERE id = ?")
+                .bind(streamer_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found(format!("主播 {streamer_id}")))?;
+        if parse_platform(&streamer_platform)? != platform {
+            return Err(AppError::validation("关联账号必须与主播使用同一平台"));
+        }
         sqlx::query(
-            "INSERT INTO linked_accounts (streamer_id, mid, name, avatar_url, created_at)
-             VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO linked_accounts
+                (streamer_id, platform, mid, name, avatar_url, handle, profile_url, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(streamer_id, mid) DO UPDATE SET
+                platform = excluded.platform,
                 name = excluded.name,
                 avatar_url = CASE
                     WHEN excluded.avatar_url LIKE 'data:image/%' THEN excluded.avatar_url
                     WHEN linked_accounts.avatar_url LIKE 'data:image/%' THEN linked_accounts.avatar_url
                     WHEN excluded.avatar_url <> '' THEN excluded.avatar_url
                     ELSE linked_accounts.avatar_url END,
+                handle = COALESCE(excluded.handle, linked_accounts.handle),
+                profile_url = COALESCE(excluded.profile_url, linked_accounts.profile_url),
                 revision = linked_accounts.revision + 1",
         )
         .bind(streamer_id)
+        .bind(platform.as_str())
         .bind(mid)
         .bind(name)
         .bind(avatar_url)
+        .bind(handle)
+        .bind(profile_url)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query_as::<_, LinkedAccountRow>(
-            "SELECT id, streamer_id, mid, name, avatar_url, revision, created_at
+            "SELECT id, streamer_id, platform, mid, name, avatar_url, handle, profile_url, revision, created_at
              FROM linked_accounts WHERE streamer_id = ? AND mid = ?",
         )
         .bind(streamer_id)
@@ -1342,9 +1592,12 @@ impl SqliteStore {
         Ok(LinkedAccount {
             id: row.id,
             streamer_id: row.streamer_id,
+            platform: parse_platform(&row.platform)?,
             mid: row.mid,
             name: row.name,
             avatar_url: row.avatar_url,
+            handle: row.handle,
+            profile_url: row.profile_url,
             revision: row.revision,
             created_at: parse_ts(&row.created_at)?,
         })
@@ -1370,26 +1623,6 @@ impl SqliteStore {
     }
 
     pub async fn save_dynamic_post(&self, post: &DynamicPost) -> AppResult<()> {
-        self.save_dynamic_post_with_state(post, Utc::now(), None)
-            .await
-    }
-
-    pub(crate) async fn dynamic_post_state(&self, id: &str) -> AppResult<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT processing_json FROM dynamic_posts WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?
-                .flatten(),
-        )
-    }
-
-    pub(crate) async fn save_dynamic_post_with_state(
-        &self,
-        post: &DynamicPost,
-        fetched_at: DateTime<Utc>,
-        state: Option<&str>,
-    ) -> AppResult<()> {
         let images = serde_json::to_string(&post.images)?;
         let reserve = post
             .reserve
@@ -1399,18 +1632,13 @@ impl SqliteStore {
         sqlx::query(
             "INSERT INTO dynamic_posts
                 (id, author_mid, author_name, published_at, text, images_json, source_url, raw_kind,
-                 reserve_json, fetched_at, processing_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 reserve_json, fetched_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
-                author_mid = excluded.author_mid,
                 author_name = excluded.author_name,
-                published_at = excluded.published_at,
                 text = excluded.text,
                 images_json = excluded.images_json,
-                source_url = excluded.source_url,
-                raw_kind = excluded.raw_kind,
                 reserve_json = excluded.reserve_json,
-                processing_json = excluded.processing_json,
                 fetched_at = excluded.fetched_at",
         )
         .bind(&post.id)
@@ -1422,8 +1650,7 @@ impl SqliteStore {
         .bind(&post.source_url)
         .bind(&post.raw_kind)
         .bind(reserve)
-        .bind(fetched_at.to_rfc3339())
-        .bind(state)
+        .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1505,6 +1732,58 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 一条动态一次调用后的整体结果缓存，按 `post_id:content_digest:model:prompt_version` 去重。
+    pub async fn save_post_analysis(
+        &self,
+        cache_key: &str,
+        post_id: &str,
+        content_digest: &str,
+        model: &str,
+        prompt_version: &str,
+        result: &Value,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO post_analyses
+                (cache_key, post_id, content_digest, model, prompt_version, result_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(cache_key)
+        .bind(post_id)
+        .bind(content_digest)
+        .bind(model)
+        .bind(prompt_version)
+        .bind(serde_json::to_string(result)?)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_post_analysis(&self, cache_key: &str) -> AppResult<Option<Value>> {
+        Ok(self
+            .load_post_analysis_entry(cache_key)
+            .await?
+            .map(|(result, _)| result))
+    }
+
+    /// 连同写入时间一起取回来：空结果要按“多久之后重试”判断是否还算命中。
+    pub async fn load_post_analysis_entry(
+        &self,
+        cache_key: &str,
+    ) -> AppResult<Option<(Value, String)>> {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT result_json, created_at FROM post_analyses WHERE cache_key = ?")
+                .bind(cache_key)
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(|(text, created_at)| {
+            serde_json::from_str(&text)
+                .map(|value| (value, created_at))
+                .map_err(AppError::from)
+        })
+        .transpose()
+    }
+
     pub async fn get_image_analysis_cache_key(
         &self,
         post_id: &str,
@@ -1552,14 +1831,40 @@ impl SqliteStore {
     pub async fn upsert_schedule(&self, input: &NewSchedule) -> AppResult<(Schedule, bool)> {
         validate_schedule_input(input)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (id, inserted) = self.upsert_schedule_on(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok((self.get_schedule(id).await?, inserted))
+    }
+
+    async fn upsert_schedule_on(
+        &self,
+        tx: &mut SqliteConnection,
+        input: &NewSchedule,
+    ) -> AppResult<(i64, bool)> {
+        validate_schedule_input(input)?;
         let existing_id: Option<i64> = if let Some(identity) = input.source_identity.as_deref() {
-            sqlx::query_scalar(
+            // 先按来源 identity 找同一份来源写入过的场次；找不到再退回自然键。
+            // 直接 INSERT 会撞 UNIQUE(streamer_id, start_at, title)：同一个场次
+            // 可能先由预约卡或另一条动态以别的 identity 落库，这次是正常写入，
+            // 不该把整批刷新打断。
+            let by_identity = sqlx::query_scalar(
                 "SELECT id FROM schedules WHERE streamer_id = ? AND source_identity = ?",
             )
             .bind(input.streamer_id)
             .bind(identity)
             .fetch_optional(&mut *tx)
-            .await?
+            .await?;
+            match by_identity {
+                Some(id) => Some(id),
+                None => sqlx::query_scalar(
+                    "SELECT id FROM schedules WHERE streamer_id = ? AND start_at = ? AND title = ?",
+                )
+                .bind(input.streamer_id)
+                .bind(input.start_at.to_rfc3339())
+                .bind(&input.title)
+                .fetch_optional(&mut *tx)
+                .await?,
+            }
         } else {
             sqlx::query_scalar(
                 "SELECT id FROM schedules WHERE streamer_id = ? AND start_at = ? AND title = ?",
@@ -1572,6 +1877,17 @@ impl SqliteStore {
         };
 
         if let Some(existing_id) = existing_id {
+            let current = sync_feed::load_schedule(tx, existing_id).await?;
+            let unchanged = if current.manual_locked {
+                locked_schedule_source_matches(&current, input)
+            } else {
+                !current.cancelled && schedule_matches_input(&current, input)
+            };
+            if unchanged {
+                self.attach_schedule_source_on(tx, existing_id, input, SyncActor::collector())
+                    .await?;
+                return Ok((existing_id, false));
+            }
             let now = Utc::now().to_rfc3339();
             let manual_locked: i64 =
                 sqlx::query_scalar("SELECT manual_locked FROM schedules WHERE id = ?")
@@ -1627,12 +1943,11 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await?;
             }
-            self.emit_schedule_change(&mut tx, existing_id, "upsert", SyncActor::collector())
+            self.emit_schedule_change(tx, existing_id, "upsert", SyncActor::collector())
                 .await?;
-            self.attach_schedule_source_on(&mut tx, existing_id, input, SyncActor::collector())
+            self.attach_schedule_source_on(tx, existing_id, input, SyncActor::collector())
                 .await?;
-            tx.commit().await?;
-            return Ok((self.get_schedule(existing_id).await?, false));
+            return Ok((existing_id, false));
         }
 
         let now = Utc::now().to_rfc3339();
@@ -1666,12 +1981,11 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         let id = result.last_insert_rowid();
-        self.emit_schedule_change(&mut tx, id, "upsert", SyncActor::collector())
+        self.emit_schedule_change(tx, id, "upsert", SyncActor::collector())
             .await?;
-        self.attach_schedule_source_on(&mut tx, id, input, SyncActor::collector())
+        self.attach_schedule_source_on(tx, id, input, SyncActor::collector())
             .await?;
-        tx.commit().await?;
-        Ok((self.get_schedule(id).await?, true))
+        Ok((id, true))
     }
 
     pub async fn find_schedule_near(
@@ -1769,6 +2083,13 @@ impl SqliteStore {
         input: &NewSchedule,
     ) -> AppResult<Schedule> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = sync_feed::load_schedule(&mut tx, schedule_id).await?;
+        if current.manual_locked || schedule_matches_input(&current, input) {
+            self.attach_schedule_source_on(&mut tx, schedule_id, input, SyncActor::collector())
+                .await?;
+            tx.commit().await?;
+            return self.get_schedule(schedule_id).await;
+        }
         sqlx::query(
             "UPDATE schedules SET participants_json = ?, title = ?, start_at = ?, end_at = ?,
                     room_url = ?, room_owner_mid = ?, room_owner_name = ?, confidence = ?,
@@ -1810,7 +2131,6 @@ impl SqliteStore {
         canonical_revision: i64,
         duplicate_id: i64,
         duplicate_revision: i64,
-        duplicate_input: &NewSchedule,
         merge_input: Option<&NewSchedule>,
     ) -> AppResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1835,6 +2155,19 @@ impl SqliteStore {
             || current_canonical_revision != canonical_revision
             || (merge_input.is_some() && canonical_locked != 0)
         {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        // Distinct broadcast identities are distinct sessions even when starts
+        // happen to be close. Never violate the unique schedule ownership index.
+        let bound_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM live_broadcasts WHERE schedule_id IN (?, ?)")
+                .bind(canonical_id)
+                .bind(duplicate_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if bound_count > 1 {
             tx.commit().await?;
             return Ok(false);
         }
@@ -1872,25 +2205,84 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await?;
             if updated.rows_affected() != 1 {
-                return Err(AppError::validation("团播日程在合并期间已被修改"));
+                return Err(AppError::validation("日程在合并期间已被修改"));
             }
             self.emit_schedule_change(&mut tx, canonical_id, "upsert", SyncActor::collector())
                 .await?;
-            self.attach_schedule_source_on(
-                &mut tx,
-                canonical_id,
-                merge_input,
-                SyncActor::collector(),
+        }
+
+        let source_identities: Vec<String> = sqlx::query_scalar(
+            "SELECT source_identity FROM schedule_sources WHERE schedule_id = ? ORDER BY id",
+        )
+        .bind(duplicate_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO schedule_sources
+                (schedule_id, platform, source_kind, source_post_id, source_image_url,
+                 source_fingerprint, source_identity, confidence, created_at, revision)
+             SELECT ?, platform, source_kind, source_post_id, source_image_url,
+                    source_fingerprint, source_identity, confidence, created_at, revision
+             FROM schedule_sources WHERE schedule_id = ?
+             ON CONFLICT(schedule_id, source_identity) DO UPDATE SET
+                confidence = MAX(schedule_sources.confidence, excluded.confidence),
+                source_kind = CASE WHEN excluded.confidence > schedule_sources.confidence
+                    THEN excluded.source_kind ELSE schedule_sources.source_kind END,
+                source_post_id = CASE WHEN excluded.confidence > schedule_sources.confidence
+                    THEN excluded.source_post_id ELSE schedule_sources.source_post_id END,
+                source_image_url = COALESCE(excluded.source_image_url, schedule_sources.source_image_url),
+                source_fingerprint = COALESCE(excluded.source_fingerprint, schedule_sources.source_fingerprint),
+                revision = schedule_sources.revision + 1",
+        )
+        .bind(canonical_id)
+        .bind(duplicate_id)
+        .execute(&mut *tx)
+        .await?;
+        for identity in source_identities {
+            let source_id: i64 = sqlx::query_scalar(
+                "SELECT id FROM schedule_sources WHERE schedule_id = ? AND source_identity = ?",
             )
+            .bind(canonical_id)
+            .bind(identity)
+            .fetch_one(&mut *tx)
             .await?;
-        } else {
-            self.attach_schedule_source_on(
-                &mut tx,
-                canonical_id,
-                duplicate_input,
-                SyncActor::collector(),
-            )
+            self.emit_schedule_source_change(&mut tx, source_id, "upsert", SyncActor::collector())
+                .await?;
+        }
+
+        // Repoint ownership before deleting; ON DELETE SET NULL would otherwise
+        // remove the live badge and detach statistics from the surviving card.
+        sqlx::query("UPDATE live_broadcasts SET schedule_id=? WHERE schedule_id=?")
+            .bind(canonical_id)
+            .bind(duplicate_id)
+            .execute(&mut *tx)
             .await?;
+        let live_owners: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM streamers WHERE live_schedule_id=?")
+                .bind(duplicate_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        sqlx::query("UPDATE streamers SET live_schedule_id=?, live_revision=live_revision+1 WHERE live_schedule_id=?")
+            .bind(canonical_id).bind(duplicate_id).execute(&mut *tx).await?;
+        for owner in live_owners {
+            self.emit_live_status_change(&mut tx, owner, SyncActor::collector())
+                .await?;
+        }
+        let sessions: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM live_sessions WHERE schedule_id=?")
+                .bind(duplicate_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        sqlx::query(
+            "UPDATE live_sessions SET schedule_id=?, revision=revision+1 WHERE schedule_id=?",
+        )
+        .bind(canonical_id)
+        .bind(duplicate_id)
+        .execute(&mut *tx)
+        .await?;
+        for session in sessions {
+            self.emit_live_session_change(&mut tx, session, "upsert", SyncActor::collector())
+                .await?;
         }
 
         if !self
@@ -1903,10 +2295,20 @@ impl SqliteStore {
             )
             .await?
         {
-            return Err(AppError::validation("团播日程在删除期间已被修改"));
+            return Err(AppError::validation("日程在删除期间已被修改"));
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// 按日程 id 反查所属主播；不存在时返回 `None`（供权限层统一转 404）。
+    pub async fn schedule_streamer_id(&self, id: i64) -> AppResult<Option<i64>> {
+        let streamer_id =
+            sqlx::query_scalar("SELECT streamer_id FROM schedules WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(streamer_id)
     }
 
     pub async fn get_schedule(&self, id: i64) -> AppResult<Schedule> {
@@ -1971,17 +2373,6 @@ impl SqliteStore {
         .await?;
         rows.into_iter().map(map_schedule).collect()
     }
-    /// 返回某条日程所属的主播 id；日程不存在时返回 `None`。
-    /// 网页端用它做「主播级维护授权」判定：只有该主播的活跃维护员才能改这条日程。
-    pub async fn schedule_streamer_id(&self, schedule_id: i64) -> AppResult<Option<i64>> {
-        let streamer_id: Option<i64> =
-            sqlx::query_scalar("SELECT streamer_id FROM schedules WHERE id = ?1")
-                .bind(schedule_id)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(streamer_id)
-    }
-
     async fn get_schedule_on(
         &self,
         conn: &mut sqlx::SqliteConnection,
@@ -2140,6 +2531,8 @@ impl SqliteStore {
             return Err(AppError::not_found(format!("日程 {id}")));
         }
         self.emit_schedule_change(&mut tx, id, "upsert", SyncActor::collector())
+            .await?;
+        self.clear_live_schedule_status_on(&mut tx, id, SyncActor::collector())
             .await?;
         tx.commit().await?;
         self.get_schedule(id).await
@@ -2696,6 +3089,22 @@ impl SqliteStore {
                 .await?;
             }
         }
+        self.clear_live_schedule_status_on(tx, id, actor).await?;
+        let sessions: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM live_sessions WHERE schedule_id=?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        sqlx::query(
+            "UPDATE live_sessions SET schedule_id=NULL, revision=revision+1 WHERE schedule_id=?",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        for session in sessions {
+            self.emit_live_session_change(tx, session, "upsert", actor)
+                .await?;
+        }
         if source_kind != "manual" {
             let mut suppressions = Vec::new();
             if let (Some(post_id), Some(fingerprint)) =
@@ -2786,6 +3195,151 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 删除已经没有任何 `schedule_sources` 的孤儿场次。
+    /// 手动锁定、仍有来源、或已被删掉的场次都跳过；返回真正删掉的行 id。
+    pub async fn delete_orphan_schedules(&self, candidates: &[i64]) -> AppResult<Vec<i64>> {
+        let mut deleted = Vec::new();
+        for id in candidates {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let manual_locked: Option<i64> =
+                sqlx::query_scalar("SELECT manual_locked FROM schedules WHERE id = ?")
+                    .bind(*id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(manual_locked) = manual_locked else {
+                continue;
+            };
+            if manual_locked != 0 {
+                continue;
+            }
+            let remaining: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM schedule_sources WHERE schedule_id = ?")
+                    .bind(*id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if remaining > 0 {
+                continue;
+            }
+            let removed = self
+                .delete_schedule_on(&mut tx, *id, true, None, SyncActor::system())
+                .await?;
+            tx.commit().await?;
+            if removed {
+                deleted.push(*id);
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// 删除该动态下 identity 不在 `keep` 里的 `schedule_sources`，返回 (被删 identity, 所属 schedule_id)。
+    /// 只删 source 行，不删 schedule 行；孤儿场次由 service 层调用 `delete_schedule` 处理。
+    pub async fn delete_schedule_sources_except(
+        &self,
+        post_id: &str,
+        keep: &[String],
+    ) -> AppResult<Vec<(String, i64)>> {
+        let keep_set: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = sqlx::query(
+            "SELECT id, source_identity, schedule_id FROM schedule_sources
+             WHERE source_post_id = ?
+             ORDER BY id",
+        )
+        .bind(post_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut removed = Vec::new();
+        for row in rows {
+            let source_id: i64 = row.try_get("id")?;
+            let identity: String = row.try_get("source_identity")?;
+            if keep_set.contains(identity.as_str()) {
+                continue;
+            }
+            let schedule_id: i64 = row.try_get("schedule_id")?;
+            self.emit_schedule_source_change(&mut tx, source_id, "delete", SyncActor::system())
+                .await?;
+            sqlx::query("DELETE FROM schedule_sources WHERE id = ?")
+                .bind(source_id)
+                .execute(&mut *tx)
+                .await?;
+            removed.push((identity, schedule_id));
+        }
+        tx.commit().await?;
+        Ok(removed)
+    }
+
+    /// 只清理「当前分析里已经不存在的来源」：来源编号尾号是事件序号。
+    ///
+    /// - 尾号 `>= event_count`：这一版结果里没有第 N 条事件了（旧提示词、
+    ///   旧的逐图缓存、被合并掉的重复场次留下的编号），清掉。
+    /// - 尾号在范围内、且 `replaced` 里这个序号已经换了新编号：同一条事件
+    ///   被新一轮结果重新覆盖了（摘要变了），旧编号属于同一场，清掉不会丢
+    ///   日程——新编号已经挂在这条日程上。
+    /// - 其它一律保留。摘要变了但这一轮没重新写到的，不许删：那正是同一场
+    ///   直播时有时无的根源（删了来源会连带触发 `delete_orphan_schedules`）。
+    ///
+    /// 与 [`Self::delete_schedule_sources_except`] 的区别：那个按「本轮写没写」
+    /// 判断，摘要一变就把上一轮写入的来源全删掉；这个按事件序号判断。
+    ///
+    /// `keep` 里的编号无论尾号如何都保留；`event_count == 0`（一条事件都
+    /// 没识别出来）时一条都不动——模型偶尔看走眼，不能因此删掉还能用的场次。
+    pub async fn prune_schedule_sources_beyond(
+        &self,
+        post_id: &str,
+        event_count: usize,
+        keep: &[String],
+        replaced: &std::collections::HashMap<usize, String>,
+    ) -> AppResult<Vec<(String, i64)>> {
+        if event_count == 0 {
+            return Ok(Vec::new());
+        }
+        let keep_set: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // 只看这条动态的 text/image 来源：预约卡来源（`reserve:{post}`）尾号是
+        // 动态 id，按序号解析会把它误判成过期。
+        let rows = sqlx::query(
+            "SELECT id, source_identity, schedule_id FROM schedule_sources
+             WHERE source_post_id = ?
+               AND source_kind IN ('text', 'image', 'youtube_community', 'youtube_live')
+             ORDER BY id",
+        )
+        .bind(post_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut removed = Vec::new();
+        for row in rows {
+            let source_id: i64 = row.try_get("id")?;
+            let identity: String = row.try_get("source_identity")?;
+            if keep_set.contains(identity.as_str()) {
+                continue;
+            }
+            let Some(event_index) = identity
+                .rsplit(':')
+                .next()
+                .and_then(|tail| tail.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            let stale = event_index >= event_count
+                || replaced
+                    .get(&event_index)
+                    .is_some_and(|fresh| fresh != &identity);
+            if !stale {
+                continue;
+            }
+            let schedule_id: i64 = row.try_get("schedule_id")?;
+            self.emit_schedule_source_change(&mut tx, source_id, "delete", SyncActor::system())
+                .await?;
+            sqlx::query("DELETE FROM schedule_sources WHERE id = ?")
+                .bind(source_id)
+                .execute(&mut *tx)
+                .await?;
+            removed.push((identity, schedule_id));
+        }
+        tx.commit().await?;
+        Ok(removed)
+    }
+
     pub async fn add_source_suppression(
         &self,
         streamer_id: i64,
@@ -2825,7 +3379,7 @@ impl SqliteStore {
 
     pub async fn list_source_suppressions(&self) -> AppResult<Vec<SourceSuppression>> {
         let rows = sqlx::query(
-            "SELECT id, streamer_id, source_post_id, source_fingerprint, revision, created_at
+            "SELECT id, streamer_id, platform, source_post_id, source_fingerprint, revision, created_at
              FROM source_suppressions ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -2835,6 +3389,7 @@ impl SqliteStore {
                 Ok(SourceSuppression {
                     id: row.try_get("id")?,
                     streamer_id: row.try_get("streamer_id")?,
+                    platform: parse_platform(&row.try_get::<String, _>("platform")?)?,
                     source_post_id: row.try_get("source_post_id")?,
                     source_fingerprint: row.try_get("source_fingerprint")?,
                     revision: row.try_get("revision")?,
@@ -2876,19 +3431,61 @@ impl SqliteStore {
     ) -> AppResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let previous = sqlx::query(
-            "SELECT live_is_live, live_title, live_cover, live_url, live_started_at
+            "SELECT platform, live_is_live, live_title, live_cover, live_url, live_video_id,
+                    live_started_at, live_checked_at, live_schedule_id, live_schedule_known
              FROM streamers WHERE id = ?",
         )
         .bind(streamer_id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AppError::not_found(format!("主播 {streamer_id}")))?;
+        let streamer_platform = parse_platform(&previous.try_get::<String, _>("platform")?)?;
+        if streamer_platform != snapshot.platform {
+            return Err(AppError::validation(format!(
+                "直播状态平台不匹配：主播为 {streamer_platform}，快照为 {}",
+                snapshot.platform
+            )));
+        }
         let previous_is_live: i64 = previous.try_get("live_is_live")?;
         let previous_title: Option<String> = previous.try_get("live_title")?;
         let previous_cover: Option<String> = previous.try_get("live_cover")?;
         let previous_live_url: Option<String> = previous.try_get("live_url")?;
+        let previous_live_video_id: Option<String> = previous.try_get("live_video_id")?;
         let previous_started_at: Option<String> = previous.try_get("live_started_at")?;
-        let snapshot_started_at = snapshot.started_at.map(|value| value.to_rfc3339());
+        let previous_checked: Option<String> = previous.try_get("live_checked_at")?;
+        if parse_opt_ts(previous_checked.as_deref())?.is_some_and(|time| time > snapshot.checked_at)
+        {
+            return Ok(previous_is_live != 0);
+        }
+        let broadcast = self
+            .observe_live_broadcast_on(&mut tx, streamer_id, snapshot)
+            .await?;
+        let bound_id = broadcast
+            .as_ref()
+            .and_then(|broadcast| broadcast.schedule_id);
+        let schedule_id: Option<i64> = if let Some(id) = bound_id {
+            sqlx::query_scalar("SELECT id FROM schedules WHERE id=? AND cancelled=0")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+        } else {
+            None
+        };
+        let previous_schedule_id: Option<i64> = previous.try_get("live_schedule_id")?;
+        let previous_schedule_known: i64 = previous.try_get("live_schedule_known")?;
+        // The broadcast state owns the first start timestamp. A platform live_time
+        // reset is a new segment, not a new card or a new display start.
+        let snapshot_started_at = if snapshot.is_live {
+            broadcast
+                .as_ref()
+                .map(|value| value.started_at.clone())
+                .or_else(|| snapshot.started_at.map(|value| value.to_rfc3339()))
+        } else {
+            broadcast
+                .as_ref()
+                .map(|value| value.started_at.clone())
+                .or(previous_started_at.clone())
+        };
         let changed = previous_is_live != (snapshot.is_live as i64)
             || previous_title.as_deref().unwrap_or_default() != snapshot.title
             || previous_cover.as_deref() != snapshot.cover_url.as_deref()
@@ -2896,17 +3493,99 @@ impl SqliteStore {
                 .live_url
                 .as_deref()
                 .is_some_and(|url| previous_live_url.as_deref() != Some(url))
-            || previous_started_at.as_deref() != snapshot_started_at.as_deref();
+            || previous_live_video_id.as_deref() != snapshot.live_video_id.as_deref()
+            || previous_started_at.as_deref() != snapshot_started_at.as_deref()
+            || previous_schedule_id != schedule_id
+            || previous_schedule_known == 0;
         sqlx::query(
             "UPDATE streamers SET live_is_live = ?, live_title = ?, live_cover = ?,
-                    live_url = COALESCE(?, live_url), live_started_at = ?, live_checked_at = ?,
+                    live_url = COALESCE(?, live_url), live_video_id = ?, live_started_at = ?,
+                    live_checked_at = ?, live_schedule_id = ?, live_schedule_known = 1,
                     updated_at = ?, live_revision = live_revision + ? WHERE id = ?",
         )
         .bind(snapshot.is_live)
         .bind(&snapshot.title)
         .bind(&snapshot.cover_url)
         .bind(&snapshot.live_url)
+        .bind(&snapshot.live_video_id)
         .bind(snapshot_started_at)
+        .bind(snapshot.checked_at.to_rfc3339())
+        .bind(schedule_id)
+        .bind(Utc::now().to_rfc3339())
+        .bind(if changed { 1_i64 } else { 0_i64 })
+        .bind(streamer_id)
+        .execute(&mut *tx)
+        .await?;
+        if changed {
+            self.emit_live_status_change(&mut tx, streamer_id, SyncActor::collector())
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(previous_is_live != 0)
+    }
+
+    pub async fn set_youtube_live_status(
+        &self,
+        streamer_id: i64,
+        snapshot: &LiveSnapshot,
+    ) -> AppResult<bool> {
+        if snapshot.platform != Platform::Youtube {
+            return Err(AppError::validation("YouTube 直播状态平台不匹配"));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let previous = sqlx::query(
+            "SELECT platform, live_is_live, live_title, live_cover, live_url, live_video_id,
+                    live_started_at, live_checked_at
+             FROM streamers WHERE id = ?",
+        )
+        .bind(streamer_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("主播 {streamer_id}")))?;
+        let platform = parse_platform(&previous.try_get::<String, _>("platform")?)?;
+        if platform != Platform::Youtube {
+            return Err(AppError::validation("主播不是 YouTube 频道"));
+        }
+        let previous_is_live: i64 = previous.try_get("live_is_live")?;
+        let previous_title: Option<String> = previous.try_get("live_title")?;
+        let previous_cover: Option<String> = previous.try_get("live_cover")?;
+        let previous_live_url: Option<String> = previous.try_get("live_url")?;
+        let previous_live_video_id: Option<String> = previous.try_get("live_video_id")?;
+        let previous_started_at: Option<String> = previous.try_get("live_started_at")?;
+        let previous_checked: Option<String> = previous.try_get("live_checked_at")?;
+        if parse_opt_ts(previous_checked.as_deref())?.is_some_and(|time| time > snapshot.checked_at)
+        {
+            return Ok(previous_is_live != 0);
+        }
+        let started_at = snapshot
+            .started_at
+            .map(|value| value.to_rfc3339())
+            .or_else(|| {
+                (previous_is_live != 0)
+                    .then(|| previous_started_at.clone())
+                    .flatten()
+            });
+        let changed = previous_is_live != (snapshot.is_live as i64)
+            || previous_title.as_deref().unwrap_or_default() != snapshot.title
+            || previous_cover.as_deref() != snapshot.cover_url.as_deref()
+            || snapshot
+                .live_url
+                .as_deref()
+                .is_some_and(|url| previous_live_url.as_deref() != Some(url))
+            || previous_live_video_id.as_deref() != snapshot.live_video_id.as_deref()
+            || previous_started_at.as_deref() != started_at.as_deref();
+        sqlx::query(
+            "UPDATE streamers SET live_is_live = ?, live_title = ?, live_cover = ?,
+                    live_url = COALESCE(?, live_url), live_video_id = ?, live_started_at = ?,
+                    live_checked_at = ?, live_schedule_id = NULL, live_schedule_known = 1,
+                    updated_at = ?, live_revision = live_revision + ? WHERE id = ?",
+        )
+        .bind(snapshot.is_live)
+        .bind(&snapshot.title)
+        .bind(&snapshot.cover_url)
+        .bind(&snapshot.live_url)
+        .bind(&snapshot.live_video_id)
+        .bind(started_at)
         .bind(snapshot.checked_at.to_rfc3339())
         .bind(Utc::now().to_rfc3339())
         .bind(if changed { 1_i64 } else { 0_i64 })
@@ -3005,9 +3684,9 @@ impl SqliteStore {
 
     pub async fn list_live_statuses(&self) -> AppResult<Vec<LiveStatus>> {
         let rows = sqlx::query_as::<_, LiveStatusRow>(
-            "SELECT id AS streamer_id, mid, name AS streamer_name, avatar_url, live_is_live,
-                    live_title, live_cover, live_url, live_checked_at, live_started_at,
-                    live_notify_enabled, live_revision AS revision
+            "SELECT id AS streamer_id, platform, mid, name AS streamer_name, avatar_url, live_is_live,
+                    live_title, live_cover, live_url, live_video_id, live_checked_at, live_started_at,
+                    live_schedule_id, live_schedule_known, live_notify_enabled, live_revision AS revision
              FROM streamers ORDER BY name COLLATE NOCASE",
         )
         .fetch_all(&self.pool)
@@ -3015,7 +3694,10 @@ impl SqliteStore {
         rows.into_iter()
             .map(|row| {
                 Ok(LiveStatus {
+                    schedule_id: row.live_schedule_id,
+                    schedule_known: row.live_schedule_known != 0,
                     streamer_id: row.streamer_id,
+                    platform: parse_platform(&row.platform)?,
                     mid: row.mid,
                     streamer_name: row.streamer_name,
                     avatar_url: row.avatar_url,
@@ -3023,6 +3705,7 @@ impl SqliteStore {
                     title: row.live_title.unwrap_or_default(),
                     cover_url: row.live_cover,
                     live_url: row.live_url,
+                    live_video_id: row.live_video_id,
                     online: 0,
                     started_at: parse_opt_ts(row.live_started_at.as_deref())?,
                     checked_at: parse_opt_ts(row.live_checked_at.as_deref())?
@@ -3139,12 +3822,13 @@ impl SqliteStore {
                 let resumable = sqlx::query(
                     "SELECT id FROM live_sessions
                      WHERE streamer_id = ? AND room_id = ? AND started_at < ?
-                       AND (ended_at IS NULL OR ended_at >= ?)
+                       AND (ended_at >= ? OR (ended_at IS NULL AND updated_at >= ?))
                      ORDER BY started_at DESC, id DESC LIMIT 1",
                 )
                 .bind(streamer_id)
                 .bind(room_id)
                 .bind(&started)
+                .bind(&merge_floor)
                 .bind(&merge_floor)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -3261,11 +3945,11 @@ impl SqliteStore {
 
     pub async fn get_live_session(&self, id: i64) -> AppResult<LiveSession> {
         let row = sqlx::query_as::<_, LiveSessionRow>(
-            "SELECT id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
+            "SELECT id, schedule_id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
                     duration_seconds, peak_online, peak_high_energy, avg_online, online_samples, online_total,
                     revenue_cents, gift_revenue_cents, super_chat_revenue_cents, guard_revenue_cents,
                     paid_user_count, interactive_user_count, danmaku_count, gift_count,
-                    super_chat_count, guard_count, reconnect_count, segment_count, data_quality, collector_state,
+                    super_chat_count, guard_count, membership_count, youtube_stats_available, reconnect_count, segment_count, data_quality, collector_state,
                     created_at, updated_at, revision
              FROM live_sessions WHERE id = ?",
         )
@@ -3285,11 +3969,11 @@ impl SqliteStore {
         let mut tx = self.pool.begin().await?;
         let rows = if let Some(streamer_id) = streamer_id {
             sqlx::query_as::<_, LiveSessionRow>(
-                "SELECT id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
+                "SELECT id, schedule_id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
                         duration_seconds, peak_online, peak_high_energy, avg_online, online_samples, online_total,
                         revenue_cents, gift_revenue_cents, super_chat_revenue_cents, guard_revenue_cents,
                         paid_user_count, interactive_user_count, danmaku_count, gift_count,
-                        super_chat_count, guard_count, reconnect_count, segment_count, data_quality, collector_state,
+                        super_chat_count, guard_count, membership_count, youtube_stats_available, reconnect_count, segment_count, data_quality, collector_state,
                         created_at, updated_at, revision
                  FROM live_sessions WHERE streamer_id = ?
                  ORDER BY started_at DESC LIMIT ?",
@@ -3300,11 +3984,11 @@ impl SqliteStore {
             .await?
         } else {
             sqlx::query_as::<_, LiveSessionRow>(
-                "SELECT id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
+                "SELECT id, schedule_id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
                         duration_seconds, peak_online, peak_high_energy, avg_online, online_samples, online_total,
                         revenue_cents, gift_revenue_cents, super_chat_revenue_cents, guard_revenue_cents,
                         paid_user_count, interactive_user_count, danmaku_count, gift_count,
-                        super_chat_count, guard_count, reconnect_count, segment_count, data_quality, collector_state,
+                        super_chat_count, guard_count, membership_count, youtube_stats_available, reconnect_count, segment_count, data_quality, collector_state,
                         created_at, updated_at, revision
                  FROM live_sessions ORDER BY started_at DESC LIMIT ?",
             )
@@ -3386,7 +4070,7 @@ impl SqliteStore {
             };
             let started_at = parse_ts(&row.started_at)?;
             let updated_at = parse_ts(&row.updated_at)?;
-            let (_, revenue_cents) = Self::reconciled_revenue(
+            let revenue_cents = Self::reconciled_revenue_cents(
                 row.revenue_cents,
                 row.guard_revenue_cents,
                 differences.get(&row.id).copied(),
@@ -3508,6 +4192,73 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub async fn find_live_session_for_schedule(
+        &self,
+        schedule_id: i64,
+    ) -> AppResult<Option<LiveSession>> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query_as::<_, LiveSessionRow>(
+            "SELECT ls.id, ls.schedule_id, ls.streamer_id, ls.streamer_name, ls.room_id, ls.title, ls.cover_url,
+                    ls.started_at, ls.ended_at, ls.duration_seconds, ls.peak_online, ls.peak_high_energy, ls.avg_online,
+                    ls.online_samples, ls.online_total, ls.revenue_cents, ls.gift_revenue_cents,
+                    ls.super_chat_revenue_cents, ls.guard_revenue_cents, ls.paid_user_count,
+                    ls.interactive_user_count, ls.danmaku_count, ls.gift_count, ls.super_chat_count,
+                    ls.guard_count, ls.membership_count, ls.youtube_stats_available, ls.reconnect_count, ls.segment_count, ls.data_quality, ls.collector_state,
+                    ls.created_at, ls.updated_at, ls.revision
+             FROM live_sessions ls
+             JOIN schedules s ON s.streamer_id = ls.streamer_id
+             WHERE s.id = ?
+               AND (ls.schedule_id = s.id OR (
+                    ls.schedule_id IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM live_broadcasts owned WHERE owned.schedule_id=s.id)
+                    AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
+                        WHERE b.streamer_id=ls.streamer_id AND b.started_at=ls.started_at)
+                    AND ABS((julianday(ls.started_at) - julianday(s.start_at)) * 86400.0) <= 7200.0001))
+             ORDER BY (ls.schedule_id = s.id) DESC,
+                      ABS(unixepoch(ls.started_at) - unixepoch(s.start_at)) ASC,
+                      ls.started_at DESC
+             LIMIT 1",
+        )
+        .bind(schedule_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut session = row.map(map_live_session).transpose()?;
+        Self::apply_guard_reconciliation(&mut tx, session.as_mut_slice()).await?;
+        tx.commit().await?;
+        Ok(session)
+    }
+
+    async fn apply_guard_reconciliation(
+        connection: &mut SqliteConnection,
+        sessions: &mut [LiveSession],
+    ) -> AppResult<()> {
+        let ids: Vec<_> = sessions
+            .iter()
+            .filter(|session| session.guard_revenue_cents > 0)
+            .map(|session| session.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let differences = Self::guard_reconciliation_adjustments(connection, &ids).await?;
+        for session in sessions {
+            let Some(difference) = differences.get(&session.id).copied() else {
+                continue;
+            };
+            let guard = i64::try_from(i128::from(session.guard_revenue_cents) + difference);
+            let total = i64::try_from(i128::from(session.revenue_cents) + difference);
+            let (Ok(guard), Ok(total)) = (guard, total) else {
+                continue;
+            };
+            if guard >= 0 && total >= guard {
+                session.guard_revenue_cents = guard;
+                session.revenue_cents = total;
+            }
+        }
+        Ok(())
+    }
+
     async fn guard_reconciliation_adjustments(
         connection: &mut SqliteConnection,
         ids: &[i64],
@@ -3534,71 +4285,20 @@ impl SqliteStore {
         Ok(differences)
     }
 
-    async fn apply_guard_reconciliation(
-        connection: &mut SqliteConnection,
-        sessions: &mut [LiveSession],
-    ) -> AppResult<()> {
-        let ids: Vec<_> = sessions
-            .iter()
-            .filter(|session| session.guard_revenue_cents > 0)
-            .map(|session| session.id)
-            .collect();
-        let differences = Self::guard_reconciliation_adjustments(connection, &ids).await?;
-        for session in sessions {
-            (session.guard_revenue_cents, session.revenue_cents) = Self::reconciled_revenue(
-                session.revenue_cents,
-                session.guard_revenue_cents,
-                differences.get(&session.id).copied(),
-            );
-        }
-        Ok(())
-    }
-
-    fn reconciled_revenue(
+    fn reconciled_revenue_cents(
         revenue_cents: i64,
         guard_revenue_cents: i64,
         difference: Option<i128>,
-    ) -> (i64, i64) {
-        if let Some(difference) = difference {
-            let guard = i64::try_from(i128::from(guard_revenue_cents) + difference);
-            let total = i64::try_from(i128::from(revenue_cents) + difference);
-            if let (Ok(guard), Ok(total)) = (guard, total) {
-                if guard >= 0 && total >= guard {
-                    return (guard, total);
-                }
-            }
+    ) -> i64 {
+        let Some(difference) = difference else {
+            return revenue_cents;
+        };
+        let guard = i128::from(guard_revenue_cents) + difference;
+        let total = i128::from(revenue_cents) + difference;
+        if guard < 0 || total < guard {
+            return revenue_cents;
         }
-        (guard_revenue_cents, revenue_cents)
-    }
-
-    pub async fn find_live_session_for_schedule(
-        &self,
-        schedule_id: i64,
-    ) -> AppResult<Option<LiveSession>> {
-        let mut tx = self.pool.begin().await?;
-        let row = sqlx::query_as::<_, LiveSessionRow>(
-            "SELECT ls.id, ls.streamer_id, ls.streamer_name, ls.room_id, ls.title, ls.cover_url,
-                    ls.started_at, ls.ended_at, ls.duration_seconds, ls.peak_online, ls.peak_high_energy, ls.avg_online,
-                    ls.online_samples, ls.online_total, ls.revenue_cents, ls.gift_revenue_cents,
-                    ls.super_chat_revenue_cents, ls.guard_revenue_cents, ls.paid_user_count,
-                    ls.interactive_user_count, ls.danmaku_count, ls.gift_count, ls.super_chat_count,
-                    ls.guard_count, ls.reconnect_count, ls.segment_count, ls.data_quality, ls.collector_state,
-                    ls.created_at, ls.updated_at, ls.revision
-             FROM live_sessions ls
-             JOIN schedules s ON s.streamer_id = ls.streamer_id
-             WHERE s.id = ?
-               AND ABS(julianday(ls.started_at) - julianday(s.start_at)) <= 0.5
-             ORDER BY ABS(julianday(ls.started_at) - julianday(s.start_at)) ASC,
-                      ls.started_at DESC
-             LIMIT 1",
-        )
-        .bind(schedule_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let mut session = row.map(map_live_session).transpose()?;
-        Self::apply_guard_reconciliation(&mut tx, session.as_mut_slice()).await?;
-        tx.commit().await?;
-        Ok(session)
+        i64::try_from(total).unwrap_or(revenue_cents)
     }
 
     pub async fn update_live_session_stats(
@@ -3624,7 +4324,14 @@ impl SqliteStore {
                  danmaku_count = ?, gift_count = ?, super_chat_count = ?, guard_count = ?,
                  reconnect_count = ?, data_quality = ?, collector_state = ?, updated_at = ?,
                  revision = revision + 1
-             WHERE id = ? AND ended_at IS NULL",
+             WHERE id = ? AND ended_at IS NULL
+               AND (peak_high_energy IS NOT ? OR revenue_cents IS NOT ?
+                    OR gift_revenue_cents IS NOT ? OR super_chat_revenue_cents IS NOT ?
+                    OR guard_revenue_cents IS NOT ? OR paid_user_count IS NOT ?
+                    OR interactive_user_count IS NOT ? OR danmaku_count IS NOT ?
+                    OR gift_count IS NOT ? OR super_chat_count IS NOT ?
+                    OR guard_count IS NOT ? OR reconnect_count IS NOT ?
+                    OR data_quality IS NOT ? OR collector_state IS NOT ?)",
         )
         .bind(stats.peak_high_energy)
         .bind(stats.revenue_cents)
@@ -3642,6 +4349,20 @@ impl SqliteStore {
         .bind(&stats.collector_state)
         .bind(Utc::now().to_rfc3339())
         .bind(id)
+        .bind(stats.peak_high_energy)
+        .bind(stats.revenue_cents)
+        .bind(stats.gift_revenue_cents)
+        .bind(stats.super_chat_revenue_cents)
+        .bind(stats.guard_revenue_cents)
+        .bind(stats.paid_user_count)
+        .bind(stats.interactive_user_count)
+        .bind(stats.danmaku_count)
+        .bind(stats.gift_count)
+        .bind(stats.super_chat_count)
+        .bind(stats.guard_count)
+        .bind(stats.reconnect_count)
+        .bind(&stats.data_quality)
+        .bind(&stats.collector_state)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() > 0 {
@@ -3799,11 +4520,11 @@ impl SqliteStore {
         streamer_id: i64,
     ) -> AppResult<Option<LiveSession>> {
         let row = sqlx::query_as::<_, LiveSessionRow>(
-            "SELECT id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
+            "SELECT id, schedule_id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
                     duration_seconds, peak_online, peak_high_energy, avg_online, online_samples, online_total,
                     revenue_cents, gift_revenue_cents, super_chat_revenue_cents, guard_revenue_cents,
                     paid_user_count, interactive_user_count, danmaku_count, gift_count,
-                    super_chat_count, guard_count, reconnect_count, segment_count, data_quality, collector_state,
+                    super_chat_count, guard_count, membership_count, youtube_stats_available, reconnect_count, segment_count, data_quality, collector_state,
                     created_at, updated_at, revision
              FROM live_sessions
              WHERE streamer_id = ? AND ended_at IS NULL
@@ -3843,6 +4564,139 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(())
     }
+
+    /// Return durable Super Chat count and distinct paid-user count.
+    pub(crate) async fn youtube_super_chat_counts(&self, session_id: i64) -> AppResult<(u64, u64)> {
+        let row = sqlx::query(
+            "SELECT
+                COUNT(*) AS super_chat_count,
+                COUNT(DISTINCT COALESCE(user_channel_id, id)) AS paid_user_count
+             FROM live_super_chat_events WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let non_negative = |value: i64| u64::try_from(value).unwrap_or(0);
+        Ok((
+            non_negative(row.try_get("super_chat_count")?),
+            non_negative(row.try_get("paid_user_count")?),
+        ))
+    }
+
+    /// Load the durable YouTube chat/Super Chat counters for one live session.
+    /// Existing databases may predate the event table; callers must combine
+    /// these values with the session counters using a maximum so old counts are
+    /// never rolled back.
+    pub(crate) async fn load_youtube_chat_event_state(
+        &self,
+        session_id: i64,
+    ) -> AppResult<YouTubeChatEventState> {
+        let chat = sqlx::query(
+            "SELECT
+                COALESCE(SUM(has_display_message), 0) AS danmaku_count,
+                COALESCE(SUM(has_membership_event), 0) AS membership_count,
+                COUNT(DISTINCT NULLIF(TRIM(author_channel_id), '')) AS interactive_user_count
+             FROM live_youtube_chat_events WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let (super_chat_count, paid_user_count) =
+            self.youtube_super_chat_counts(session_id).await?;
+
+        let non_negative = |value: i64| u64::try_from(value).unwrap_or(0);
+        Ok(YouTubeChatEventState {
+            danmaku_count: non_negative(chat.try_get("danmaku_count")?),
+            membership_count: non_negative(chat.try_get("membership_count")?),
+            interactive_user_count: non_negative(chat.try_get("interactive_user_count")?),
+            super_chat_count,
+            paid_user_count,
+        })
+    }
+
+    /// Persist one YouTube chat message before applying its counters. The
+    /// composite primary key is the session-scoped idempotency boundary across
+    /// collector restarts and prevents different sessions from suppressing each
+    /// other when a provider reuses a message id.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_youtube_chat_event(
+        &self,
+        session_id: i64,
+        message_id: &str,
+        live_chat_id: Option<&str>,
+        published_at: Option<DateTime<Utc>>,
+        author_channel_id: Option<&str>,
+        has_display_message: bool,
+        has_membership_event: bool,
+        has_monetary_event: bool,
+    ) -> AppResult<YouTubeChatEventRecord> {
+        let message_id = message_id.trim();
+        if message_id.is_empty() {
+            return Err(AppError::validation("YouTube 聊天消息 ID 不能为空"));
+        }
+        let live_chat_id = live_chat_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let author_channel_id = author_channel_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let platform: Option<String> = sqlx::query_scalar(
+            "SELECT st.platform FROM live_sessions ls
+             JOIN streamers st ON st.id = ls.streamer_id WHERE ls.id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(platform) = platform else {
+            return Err(AppError::not_found(format!("直播数据 {session_id}")));
+        };
+        if parse_platform(&platform)? != Platform::Youtube {
+            return Err(AppError::validation("聊天事件只能写入 YouTube 直播场次"));
+        }
+
+        let author_already_seen = if let Some(author_channel_id) = author_channel_id {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM live_youtube_chat_events
+                    WHERE session_id = ? AND author_channel_id = ?
+                )",
+            )
+            .bind(session_id)
+            .bind(author_channel_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            exists != 0
+        } else {
+            false
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO live_youtube_chat_events
+                (session_id, message_id, live_chat_id, published_at, author_channel_id,
+                 has_display_message, has_membership_event, has_monetary_event, captured_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(session_id, message_id) DO NOTHING",
+        )
+        .bind(session_id)
+        .bind(message_id)
+        .bind(live_chat_id)
+        .bind(published_at.map(|value| value.to_rfc3339()))
+        .bind(author_channel_id)
+        .bind(if has_display_message { 1_i64 } else { 0_i64 })
+        .bind(if has_membership_event { 1_i64 } else { 0_i64 })
+        .bind(if has_monetary_event { 1_i64 } else { 0_i64 })
+        .bind(Utc::now().to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+        let inserted = inserted.rows_affected() > 0;
+        tx.commit().await?;
+        Ok(YouTubeChatEventRecord {
+            inserted,
+            new_interactive_user: inserted && author_channel_id.is_some() && !author_already_seen,
+        })
+    }
+
     pub async fn append_event(&self, event_type: &str, payload: &Value) -> AppResult<i64> {
         let result = sqlx::query(
             "INSERT INTO event_journal (type, payload_json, created_at) VALUES (?, ?, ?)",
@@ -3927,8 +4781,9 @@ impl SqliteStore {
                     "SELECT COALESCE(MAX(revision), 0) + 1 FROM settings
                      WHERE key IN (
                         'live_poll_seconds', 'dynamic_poll_seconds', 'auto_analyze_images',
-                        'live_stats_enabled', 'fertility_enabled', 'llm_base_url',
-                        'llm_model', 'llm_prompt_version', 'proxy_port'
+                        'live_stats_enabled', 'youtube_enabled', 'fertility_enabled',
+                        'llm_base_url', 'llm_model', 'llm_prompt_version',
+                        'llm_reasoning_effort', 'llm_parallelism', 'proxy_port'
                      )",
                 )
                 .fetch_one(&mut *tx)
@@ -4160,6 +5015,40 @@ impl SqliteStore {
     }
 }
 
+// Compare the fields the automatic UPDATE actually writes, not timestamps or
+// revision metadata. Do not suppress user-visible changes such as cancellation.
+fn schedule_matches_input(current: &Schedule, input: &NewSchedule) -> bool {
+    current.participants == input.participants
+        && current.title == input.title
+        && current.start_at == input.start_at
+        && current.end_at == input.end_at
+        && current.room_url == input.room_url
+        && current.room_owner_mid == input.room_owner_mid
+        && current.room_owner_name == input.room_owner_name
+        && current.confidence == input.confidence
+        && current.source_kind == input.source_kind
+        && current.source_post_id == input.source_post_id
+        && current.source_image_url == input.source_image_url
+        && current.source_author_mid == input.source_author_mid
+        && current.source_fingerprint == input.source_fingerprint
+        && current.source_published_at == input.source_published_at
+}
+
+fn locked_schedule_source_matches(current: &Schedule, input: &NewSchedule) -> bool {
+    input
+        .source_fingerprint
+        .as_ref()
+        .is_none_or(|v| current.source_fingerprint.as_ref() == Some(v))
+        && input
+            .source_image_url
+            .as_ref()
+            .is_none_or(|v| current.source_image_url.as_ref() == Some(v))
+        && input
+            .source_author_mid
+            .as_ref()
+            .is_none_or(|v| current.source_author_mid.as_ref() == Some(v))
+}
+
 fn map_live_session(row: LiveSessionRow) -> AppResult<LiveSession> {
     let started_at = parse_ts(&row.started_at)?;
     let ended_at = parse_opt_ts(row.ended_at.as_deref())?;
@@ -4172,6 +5061,7 @@ fn map_live_session(row: LiveSessionRow) -> AppResult<LiveSession> {
         row.duration_seconds
     };
     Ok(LiveSession {
+        schedule_id: row.schedule_id,
         id: row.id,
         streamer_id: row.streamer_id,
         streamer_name: row.streamer_name,
@@ -4196,6 +5086,8 @@ fn map_live_session(row: LiveSessionRow) -> AppResult<LiveSession> {
         gift_count: row.gift_count,
         super_chat_count: row.super_chat_count,
         guard_count: row.guard_count,
+        membership_count: row.membership_count,
+        youtube_stats_available: row.youtube_stats_available.map(|value| value != 0),
         reconnect_count: row.reconnect_count,
         segment_count: row.segment_count.max(0) as u64,
         data_quality: row.data_quality,
@@ -4289,12 +5181,36 @@ fn parse_opt_ts(value: Option<&str>) -> AppResult<Option<DateTime<Utc>>> {
     value.map(parse_ts).transpose()
 }
 
+fn parse_platform(value: &str) -> AppResult<Platform> {
+    Platform::parse(value).ok_or_else(|| AppError::validation(format!("未知账号平台: {value}")))
+}
+
 fn validate_mid(mid: &str) -> AppResult<()> {
     let mid = mid.trim();
     if mid.is_empty() || mid.len() > 32 || !mid.chars().all(|ch| ch.is_ascii_digit()) {
         return Err(AppError::validation("B 站 MID 必须是数字"));
     }
     Ok(())
+}
+
+fn validate_platform_mid(platform: Platform, mid: &str) -> AppResult<()> {
+    match platform {
+        Platform::Bilibili => validate_mid(mid),
+        Platform::Youtube => {
+            let mid = mid.trim();
+            if mid.is_empty()
+                || mid.len() > 64
+                || !mid
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+            {
+                return Err(AppError::validation(
+                    "YouTube 频道 ID 必须是 1 到 64 位字母、数字、短横线或下划线",
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn normalize_aliases(mut aliases: Vec<String>, name: &str) -> Vec<String> {
@@ -4367,11 +5283,144 @@ fn validate_schedule_input(input: &NewSchedule) -> AppResult<()> {
 
 fn validate_live_url(url: &str) -> AppResult<()> {
     let parsed = url::Url::parse(url)?;
-    if parsed.scheme() != "https" || parsed.host_str() != Some("live.bilibili.com") {
+    let host = parsed.host_str().unwrap_or_default();
+    let allowed = parsed.scheme() == "https"
+        && matches!(
+            host,
+            "live.bilibili.com" | "www.youtube.com" | "youtube.com" | "youtu.be"
+        );
+    if !allowed {
         return Err(AppError::validation(
-            "直播间地址只允许 https://live.bilibili.com/",
+            "直播间地址只允许 B 站或 YouTube 的官方 HTTPS 链接",
         ));
     }
+    Ok(())
+}
+
+async fn needs_youtube_schema_migration(pool: &SqlitePool) -> AppResult<bool> {
+    // `streamers` is the first core table in the application schema. Its
+    // absence means this is a brand-new database, not an intermediate-version
+    // database that needs a pre-migration snapshot.
+    let streamers_exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'streamers'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if streamers_exists == 0 {
+        return Ok(false);
+    }
+
+    const REQUIRED_COLUMNS: [(&str, &[&str]); 5] = [
+        (
+            "streamers",
+            &[
+                "platform",
+                "handle",
+                "profile_url",
+                "uploads_playlist_id",
+                "live_video_id",
+            ],
+        ),
+        ("linked_accounts", &["platform", "handle", "profile_url"]),
+        ("schedule_sources", &["platform"]),
+        ("source_suppressions", &["platform"]),
+        (
+            "live_sessions",
+            &["membership_count", "youtube_stats_available"],
+        ),
+    ];
+
+    for (table, required) in REQUIRED_COLUMNS {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(pool)
+        .await?;
+        if exists == 0 {
+            return Ok(true);
+        }
+        let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+            .fetch_all(pool)
+            .await?;
+        let present: std::collections::HashSet<String> = rows
+            .iter()
+            .map(|row| row.get::<String, _>("name"))
+            .collect();
+        if required.iter().any(|column| !present.contains(*column)) {
+            return Ok(true);
+        }
+    }
+
+    for (kind, name) in [
+        ("table", "live_super_chat_events"),
+        ("index", "idx_live_super_chat_events_session"),
+        ("table", "live_youtube_chat_events"),
+        ("index", "idx_live_youtube_chat_events_session_captured"),
+        ("index", "idx_live_youtube_chat_events_session_author"),
+    ] {
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?")
+                .bind(kind)
+                .bind(name)
+                .fetch_one(pool)
+                .await?;
+        if exists == 0 {
+            return Ok(true);
+        }
+    }
+
+    // An intermediate beta may already have every column but still contain
+    // legacy NULL/blank platform values. That data backfill also needs a backup.
+    for table in [
+        "streamers",
+        "linked_accounts",
+        "schedule_sources",
+        "source_suppressions",
+    ] {
+        let needs_backfill: i64 = sqlx::query_scalar(&format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM {table}
+                WHERE platform IS NULL OR TRIM(platform) = ''
+            )"
+        ))
+        .fetch_one(pool)
+        .await?;
+        if needs_backfill != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// YouTube schema 迁移前用 SQLite 的一致快照写入独立备份文件。
+/// 新库或已经迁移过的库不会生成多余备份；中间 beta schema 也会生成备份。
+async fn backup_before_youtube_schema_migration(
+    pool: &SqlitePool,
+    database_path: &Path,
+) -> AppResult<()> {
+    if !needs_youtube_schema_migration(pool).await? {
+        return Ok(());
+    }
+    let file_name = database_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| AppError::validation("数据库路径必须包含有效文件名"))?;
+    let backup_path = database_path.with_file_name(format!(
+        "{file_name}.youtube-v3-backup-{}.bak",
+        uuid::Uuid::new_v4()
+    ));
+    let backup_path_text = backup_path
+        .to_str()
+        .ok_or_else(|| AppError::validation("数据库备份路径必须是有效 UTF-8"))?;
+    sqlx::query("VACUUM INTO ?1")
+        .bind(backup_path_text)
+        .execute(pool)
+        .await?;
+    tracing::info!(
+        path = %backup_path.display(),
+        "已创建 YouTube schema 迁移前数据库备份"
+    );
     Ok(())
 }
 
@@ -4382,10 +5431,13 @@ fn is_server_setting_key(key: &str) -> bool {
             | "dynamic_poll_seconds"
             | "auto_analyze_images"
             | "live_stats_enabled"
+            | "youtube_enabled"
             | "fertility_enabled"
             | "llm_base_url"
             | "llm_model"
             | "llm_prompt_version"
+            | "llm_reasoning_effort"
+            | "llm_parallelism"
             | "proxy_port"
     )
 }
@@ -4410,18 +5462,15 @@ fn ensure_setting_key_allowed(key: &str) -> AppResult<()> {
 mod tests {
     use super::*;
     use crate::models::RevenueWindow;
-    use crate::settings::{load_settings, save_settings, AppSettings, DataMode};
+    use crate::settings::{load_settings, save_settings, AppSettings, DataMode, ReasoningEffort};
     use chrono::Duration;
-
-    fn revenue_window(from: &str, to: &str) -> RevenueWindow {
-        RevenueWindow {
-            from: test_time(from),
-            to: test_time(to),
-        }
-    }
 
     fn add_input(mid: &str, name: &str) -> AddSubscription {
         AddSubscription {
+            platform: Platform::Bilibili,
+            handle: None,
+            profile_url: None,
+            uploads_playlist_id: None,
             mid: mid.to_owned(),
             name: Some(name.to_owned()),
             avatar_url: None,
@@ -4454,39 +5503,7 @@ mod tests {
         }
     }
 
-    fn test_time(value: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(value)
-            .expect("valid test timestamp")
-            .with_timezone(&Utc)
-    }
-
-    #[tokio::test]
-    async fn dynamic_processing_migrates_cached_posts_without_marking_them_successful() {
-        let store = SqliteStore::in_memory().await.expect("db");
-        sqlx::query("ALTER TABLE dynamic_posts DROP COLUMN processing_json")
-            .execute(store.pool())
-            .await
-            .expect("old schema");
-        sqlx::query(
-            "INSERT INTO dynamic_posts
-             (id, author_mid, author_name, published_at, text, images_json, source_url, raw_kind, fetched_at)
-             VALUES ('old', '100', 'name', '2026-12-12', 'cached', '[]', '', 'word', '2026-12-13')",
-        )
-        .execute(store.pool())
-        .await
-        .expect("old cache");
-        let store = SqliteStore::initialize(store.pool().clone())
-            .await
-            .expect("migrate");
-        assert_eq!(store.dynamic_post_state("old").await.unwrap(), None);
-        let text: String = sqlx::query_scalar("SELECT text FROM dynamic_posts WHERE id = 'old'")
-            .fetch_one(store.pool())
-            .await
-            .expect("preserved post");
-        assert_eq!(text, "cached");
-    }
-
-    async fn insert_live_revenue_session(
+    async fn insert_revenue_session(
         store: &SqliteStore,
         streamer_id: i64,
         streamer_name: &str,
@@ -4494,26 +5511,31 @@ mod tests {
         started_at: DateTime<Utc>,
         revenue_cents: i64,
     ) {
-        let timestamp = started_at.to_rfc3339();
-        sqlx::query(
-            "INSERT INTO live_sessions
-             (streamer_id, streamer_name, room_id, title, started_at, revenue_cents,
-              data_quality, collector_state, created_at, updated_at)
-             VALUES (?, ?, ?, '收入测试直播', ?, ?, 'complete', 'finished', ?, ?)",
-        )
-        .bind(streamer_id)
-        .bind(streamer_name)
-        .bind(room_id)
-        .bind(&timestamp)
-        .bind(revenue_cents)
-        .bind(&timestamp)
-        .bind(&timestamp)
-        .execute(store.pool())
-        .await
-        .expect("insert live revenue session");
+        let session = store
+            .ensure_live_session(
+                streamer_id,
+                room_id,
+                streamer_name,
+                "收入测试直播",
+                None,
+                started_at,
+                Utc::now(),
+            )
+            .await
+            .expect("revenue session");
+        store
+            .update_live_session_stats(
+                session.id,
+                &LiveSessionStats {
+                    revenue_cents,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("revenue stats");
     }
 
-    async fn remove_test_directory_when_released(path: &Path) {
+    pub(super) async fn remove_test_directory_when_released(path: &Path) {
         let mut last_error = None;
         for _ in 0..20 {
             match tokio::fs::remove_dir_all(path).await {
@@ -4528,14 +5550,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn youtube_schema_backup_detection_covers_intermediate_beta_schema() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("db");
+        assert!(!needs_youtube_schema_migration(&pool).await.expect("new db"));
+
+        for statement in [
+            "CREATE TABLE streamers (platform TEXT, handle TEXT, profile_url TEXT, uploads_playlist_id TEXT, live_video_id TEXT)",
+            "CREATE TABLE linked_accounts (platform TEXT, handle TEXT, profile_url TEXT)",
+            "CREATE TABLE schedule_sources (platform TEXT)",
+            "CREATE TABLE source_suppressions (platform TEXT)",
+            "CREATE TABLE live_sessions (membership_count INTEGER)",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect("intermediate schema");
+        }
+        assert!(needs_youtube_schema_migration(&pool)
+            .await
+            .expect("missing YouTube columns and table"));
+
+        sqlx::query("ALTER TABLE live_sessions ADD COLUMN youtube_stats_available INTEGER")
+            .execute(&pool)
+            .await
+            .expect("youtube stats column");
+        assert!(needs_youtube_schema_migration(&pool)
+            .await
+            .expect("missing super chat table"));
+
+        for statement in [
+            "CREATE TABLE live_super_chat_events (id TEXT PRIMARY KEY)",
+            "CREATE INDEX idx_live_super_chat_events_session ON live_super_chat_events(id)",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect("current super chat schema");
+        }
+        assert!(needs_youtube_schema_migration(&pool)
+            .await
+            .expect("missing chat event table"));
+
+        for statement in [
+            "CREATE TABLE live_youtube_chat_events (
+                session_id INTEGER,
+                message_id TEXT,
+                author_channel_id TEXT,
+                captured_at TEXT,
+                PRIMARY KEY(session_id, message_id)
+            )",
+            "CREATE INDEX idx_live_youtube_chat_events_session_captured
+             ON live_youtube_chat_events(session_id, captured_at, message_id)",
+            "CREATE INDEX idx_live_youtube_chat_events_session_author
+             ON live_youtube_chat_events(session_id, author_channel_id)",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect("current chat event schema");
+        }
+        sqlx::query("INSERT INTO streamers(platform) VALUES (NULL)")
+            .execute(&pool)
+            .await
+            .expect("nullable platform row");
+        assert!(needs_youtube_schema_migration(&pool)
+            .await
+            .expect("legacy platform value needs a backup"));
+        sqlx::query("UPDATE streamers SET platform = 'bilibili'")
+            .execute(&pool)
+            .await
+            .expect("backfilled platform row");
+        assert!(!needs_youtube_schema_migration(&pool)
+            .await
+            .expect("fully migrated schema"));
+    }
+
+    #[tokio::test]
     async fn subscription_is_idempotent() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_streamer_subscription(&add_input("100", "主播A"))
+            .add_subscription(&add_input("100", "主播A"))
             .await
             .expect("first");
         let second = store
-            .add_streamer_subscription(&add_input("100", "主播A改名"))
+            .add_subscription(&add_input("100", "主播A改名"))
             .await
             .expect("second");
         let list = store.list_streamers().await.expect("list");
@@ -4549,7 +5651,7 @@ mod tests {
     async fn fan_snapshots_update_current_count_and_do_not_regress_on_old_samples() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_streamer_subscription(&add_input("300", "粉丝主播"))
+            .add_subscription(&add_input("300", "粉丝主播"))
             .await
             .expect("streamer");
         assert_eq!(streamer.fans, None);
@@ -4581,7 +5683,7 @@ mod tests {
     async fn repair_clears_reservation_room_urls_that_belong_to_someone_else() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_streamer_subscription(&add_input("672342685", "乃琳Queen"))
+            .add_subscription(&add_input("672342685", "乃琳Queen"))
             .await
             .expect("streamer");
         sqlx::query("UPDATE streamers SET room_id = ?, live_url = ? WHERE id = ?")
@@ -4647,7 +5749,7 @@ mod tests {
 
         let store = SqliteStore::connect(&database).await.expect("db");
         let streamer = store
-            .add_streamer_subscription(&add_input("104", "备份主播"))
+            .add_subscription(&add_input("104", "备份主播"))
             .await
             .expect("add");
         let start = Utc::now() + Duration::days(1);
@@ -4696,11 +5798,11 @@ mod tests {
     async fn subscription_toggles_and_links_round_trip() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_streamer_subscription(&add_input("101", "主播B"))
+            .add_subscription(&add_input("101", "主播B"))
             .await
             .expect("add");
         store
-            .update_streamer_subscription(
+            .update_subscription(
                 streamer.id,
                 &UpdateSubscription {
                     schedule_enabled: Some(false),
@@ -4722,7 +5824,7 @@ mod tests {
         assert_eq!(loaded.linked_accounts.len(), 1);
 
         let partially_updated = store
-            .update_streamer_subscription(
+            .update_subscription(
                 streamer.id,
                 &UpdateSubscription {
                     live_stats_enabled: Some(true),
@@ -4741,15 +5843,15 @@ mod tests {
     async fn streamer_reorder_persists_and_requires_the_complete_set() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_streamer_subscription(&add_input("107", "主播甲"))
+            .add_subscription(&add_input("107", "主播甲"))
             .await
             .expect("first");
         let second = store
-            .add_streamer_subscription(&add_input("108", "主播乙"))
+            .add_subscription(&add_input("108", "主播乙"))
             .await
             .expect("second");
         let third = store
-            .add_streamer_subscription(&add_input("109", "主播丙"))
+            .add_subscription(&add_input("109", "主播丙"))
             .await
             .expect("third");
 
@@ -4781,11 +5883,11 @@ mod tests {
     async fn deleting_streamer_removes_her_schedules_links_and_suppressions() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_streamer_subscription(&add_input("105", "删除主播"))
+            .add_subscription(&add_input("105", "删除主播"))
             .await
             .expect("first");
         let second = store
-            .add_streamer_subscription(&add_input("106", "保留主播"))
+            .add_subscription(&add_input("106", "保留主播"))
             .await
             .expect("second");
         store
@@ -4827,7 +5929,7 @@ mod tests {
     async fn schedule_manual_lock_and_delete_suppression() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_streamer_subscription(&add_input("102", "主播C"))
+            .add_subscription(&add_input("102", "主播C"))
             .await
             .expect("add");
         let start = Utc::now() + Duration::days(1);
@@ -4872,7 +5974,7 @@ mod tests {
     async fn schedule_range_hides_disabled_and_cancelled() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_streamer_subscription(&add_input("103", "主播D"))
+            .add_subscription(&add_input("103", "主播D"))
             .await
             .expect("add");
         let start = Utc::now() + Duration::days(1);
@@ -4898,7 +6000,7 @@ mod tests {
         assert!(history[0].cancelled);
 
         store
-            .update_streamer_subscription(
+            .update_subscription(
                 streamer.id,
                 &UpdateSubscription {
                     schedule_enabled: Some(false),
@@ -4923,6 +6025,8 @@ mod tests {
             server_url: "http://127.0.0.1:8787".to_owned(),
             data_mode: DataMode::Server,
             proxy_port: Some(7890),
+            llm_reasoning_effort: ReasoningEffort::High,
+            llm_parallelism: 3,
             ..Default::default()
         };
         save_settings(&store, &settings).await.expect("save");
@@ -4935,10 +6039,195 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dirty_llm_settings_fall_back_to_defaults() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        // 直接写库模拟「历史遗留 / 手工改坏」的脏值：set_settings 会校验并
+        // 在同步变更里解析失败，这里要绕过它。
+        for (key, value) in [
+            ("llm_parallelism", "0"),
+            ("llm_reasoning_effort", "\"turbo\""),
+        ] {
+            sqlx::query(
+                "INSERT INTO settings (key, value, updated_at, revision) VALUES (?, ?, ?, 1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(key)
+            .bind(value)
+            .bind(Utc::now().to_rfc3339())
+            .execute(store.pool())
+            .await
+            .expect("seed dirty settings");
+        }
+        let loaded = load_settings(&store).await.expect("load");
+        assert_eq!(loaded.llm_parallelism, 1);
+        assert_eq!(loaded.llm_reasoning_effort, ReasoningEffort::Auto);
+    }
+
+    #[test]
+    fn omitted_llm_settings_deserialize_with_defaults() {
+        let raw = r#"{
+            "dataMode": "local",
+            "serverUrl": "",
+            "livePollSeconds": 20,
+            "dynamicPollSeconds": 300,
+            "autoAnalyzeImages": true,
+            "notificationsEnabled": true,
+            "llmBaseUrl": "https://api.example.com/v1",
+            "llmModel": "cn:test",
+            "llmPromptVersion": "schedule-v1"
+        }"#;
+        let settings: AppSettings = serde_json::from_str(raw).expect("deserialize");
+        assert_eq!(settings.llm_reasoning_effort, ReasoningEffort::Auto);
+        assert_eq!(settings.llm_parallelism, 1);
+        settings.validate().expect("validate");
+    }
+
+    #[tokio::test]
+    async fn llm_parallelism_rejects_out_of_range() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        let settings = AppSettings {
+            llm_parallelism: 9,
+            ..Default::default()
+        };
+        assert!(save_settings(&store, &settings).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn post_analysis_cache_round_trip() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        let cache_key = "post-1:digest:model:prompt-v1-post-v1";
+        assert!(store
+            .load_post_analysis(cache_key)
+            .await
+            .expect("miss")
+            .is_none());
+        let first = serde_json::json!({"events": [{"title": "周五杂谈"}]});
+        store
+            .save_post_analysis(cache_key, "post-1", "digest", "model", "prompt", &first)
+            .await
+            .expect("save");
+        assert_eq!(
+            store.load_post_analysis(cache_key).await.expect("hit"),
+            Some(first)
+        );
+        let replacement = serde_json::json!({"events": []});
+        store
+            .save_post_analysis(
+                cache_key,
+                "post-1",
+                "digest",
+                "model",
+                "prompt",
+                &replacement,
+            )
+            .await
+            .expect("overwrite");
+        assert_eq!(
+            store
+                .load_post_analysis(cache_key)
+                .await
+                .expect("hit again"),
+            Some(replacement)
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_stale_schedule_sources_keeps_kept_identities() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        let streamer = store
+            .add_subscription(&add_input("301", "主播D"))
+            .await
+            .expect("streamer");
+        let start_at = Utc::now() + Duration::hours(3);
+        let mut input = new_schedule(streamer.id, start_at);
+        input.source_identity = Some("image:post-9:digest:0".to_owned());
+        input.source_post_id = Some("post-9".to_owned());
+        let (schedule, created) = store.upsert_schedule(&input).await.expect("upsert");
+        assert!(created);
+
+        let mut extra = input.clone();
+        extra.source_identity = Some("image:post-9:digest:1".to_owned());
+        extra.start_at = start_at + Duration::hours(1);
+        store
+            .attach_schedule_source(schedule.id, &extra)
+            .await
+            .expect("attach");
+
+        let removed = store
+            .delete_schedule_sources_except("post-9", &["image:post-9:digest:1".to_owned()])
+            .await
+            .expect("prune");
+        assert_eq!(
+            removed,
+            vec![("image:post-9:digest:0".to_owned(), schedule.id)]
+        );
+
+        let remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT source_identity FROM schedule_sources
+             WHERE source_post_id = ? ORDER BY id",
+        )
+        .bind("post-9")
+        .fetch_all(store.pool())
+        .await
+        .expect("remaining sources");
+        assert_eq!(remaining, vec!["image:post-9:digest:1".to_owned()]);
+        // 本层只删来源行，场次本身留给 service 层决定。
+        store
+            .get_schedule(schedule.id)
+            .await
+            .expect("schedule kept");
+    }
+
+    /// 同一个场次先由预约卡（或另一条动态）以别的 identity 落库后，再来一份
+    /// 来源写入同一个 (streamer, start_at, title)：应当复用它，而不是撞
+    /// UNIQUE 约束把整批刷新打断。
+    #[tokio::test]
+    async fn upserting_the_same_slot_with_a_new_identity_reuses_the_row() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        let streamer = store
+            .add_subscription(&add_input("302", "主播E"))
+            .await
+            .expect("streamer");
+        let start_at = Utc::now() + Duration::hours(6);
+        let mut reservation = new_schedule(streamer.id, start_at);
+        reservation.source_kind = "reserve".to_owned();
+        reservation.source_identity = Some("reserve:post-77".to_owned());
+        reservation.source_post_id = Some("post-77".to_owned());
+        let (reserved, created) = store
+            .upsert_schedule(&reservation)
+            .await
+            .expect("reservation");
+        assert!(created);
+
+        let mut image = new_schedule(streamer.id, start_at);
+        image.source_kind = "image".to_owned();
+        image.source_identity = Some("image:post-77:digest:0".to_owned());
+        image.source_post_id = Some("post-77".to_owned());
+        let (same, created) = store.upsert_schedule(&image).await.expect("image source");
+
+        assert!(!created, "同一场次不该再插入一条");
+        assert_eq!(same.id, reserved.id);
+        assert_eq!(
+            store.list_all_schedules().await.expect("schedules").len(),
+            1
+        );
+        let identities: Vec<String> = sqlx::query_scalar(
+            "SELECT source_identity FROM schedule_sources
+             WHERE schedule_id = ? ORDER BY id",
+        )
+        .bind(reserved.id)
+        .fetch_all(store.pool())
+        .await
+        .expect("identities");
+        assert!(identities.contains(&"image:post-77:digest:0".to_owned()));
+        assert!(identities.contains(&"reserve:post-77".to_owned()));
+    }
+
+    #[tokio::test]
     async fn streamer_refresh_metadata_emits_sync_changes() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_streamer_subscription(&add_input("204", "同步元数据主播"))
+            .add_subscription(&add_input("204", "同步元数据主播"))
             .await
             .expect("streamer");
         let before = store
@@ -5026,11 +6315,11 @@ mod tests {
     async fn weekly_rule_creation_is_idempotent_by_caller_key() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first_streamer = store
-            .add_streamer_subscription(&add_input("201", "周表甲"))
+            .add_subscription(&add_input("201", "周表甲"))
             .await
             .expect("first streamer");
         let second_streamer = store
-            .add_streamer_subscription(&add_input("202", "周表乙"))
+            .add_subscription(&add_input("202", "周表乙"))
             .await
             .expect("second streamer");
         let input = NewWeeklyScheduleRule {
@@ -5086,7 +6375,7 @@ mod tests {
     async fn update_schedule_clears_dangling_weekly_reference() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_streamer_subscription(&add_input("205", "悬空周表主播"))
+            .add_subscription(&add_input("205", "悬空周表主播"))
             .await
             .expect("streamer");
         let (schedule, _) = store
@@ -5126,10 +6415,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identical_automatic_schedules_and_sources_do_not_emit_sync_changes() {
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_subscription(&add_input("300", "测试"))
+            .await
+            .unwrap();
+        let mut input = new_schedule(streamer.id, Utc::now() + Duration::days(1));
+        input.source_identity = Some("image:post:0".to_owned());
+        input.source_fingerprint = Some("digest".to_owned());
+        let (original, _) = store.upsert_schedule(&input).await.unwrap();
+        let seq = store.latest_sync_seq().await.unwrap();
+        let (same, created) = store.upsert_schedule(&input).await.unwrap();
+        assert!(!created);
+        assert_eq!(same.revision, original.revision);
+        assert_eq!(same.updated_at, original.updated_at);
+        store
+            .merge_schedule_auto(original.id, &input)
+            .await
+            .unwrap();
+        store
+            .attach_schedule_source(original.id, &input)
+            .await
+            .unwrap();
+        assert_eq!(store.latest_sync_seq().await.unwrap(), seq);
+        input.title = "真实变更".to_owned();
+        let (changed, _) = store.upsert_schedule(&input).await.unwrap();
+        assert_eq!(changed.title, "真实变更");
+        assert!(changed.revision > original.revision);
+        assert!(store.latest_sync_seq().await.unwrap() > seq);
+        store
+            .update_schedule(
+                original.id,
+                &UpdateSchedule {
+                    title: Some("人工标题".to_owned()),
+                    start_at: None,
+                    end_at: None,
+                    room_url: None,
+                },
+            )
+            .await
+            .unwrap();
+        let locked = store.get_schedule(original.id).await.unwrap();
+        let seq = store.latest_sync_seq().await.unwrap();
+        store.upsert_schedule(&input).await.unwrap();
+        assert_eq!(store.latest_sync_seq().await.unwrap(), seq);
+        assert_eq!(
+            store.get_schedule(original.id).await.unwrap().title,
+            locked.title
+        );
+        input.source_fingerprint = Some("changed-digest".to_owned());
+        let (changed, _) = store.upsert_schedule(&input).await.unwrap();
+        assert!(changed.source_changed);
+        assert_eq!(changed.title, locked.title);
+        assert!(store.latest_sync_seq().await.unwrap() > seq);
+    }
+
+    #[tokio::test]
+    async fn identical_live_summaries_do_not_emit_but_state_changes_do() {
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_subscription(&add_input("301", "测试"))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let session = store
+            .ensure_live_session(streamer.id, "99", "测试", "直播", None, now, now)
+            .await
+            .unwrap();
+        let mut stats = LiveSessionStats {
+            data_quality: "collecting".to_owned(),
+            collector_state: "active".to_owned(),
+            ..Default::default()
+        };
+        store
+            .update_live_session_stats(session.id, &stats)
+            .await
+            .unwrap();
+        let seq = store.latest_sync_seq().await.unwrap();
+        store
+            .update_live_session_stats(session.id, &stats)
+            .await
+            .unwrap();
+        assert_eq!(store.latest_sync_seq().await.unwrap(), seq);
+        stats.collector_state = "reconnecting".to_owned();
+        store
+            .update_live_session_stats(session.id, &stats)
+            .await
+            .unwrap();
+        assert!(store.latest_sync_seq().await.unwrap() > seq);
+        let seq = store.latest_sync_seq().await.unwrap();
+        store
+            .finish_live_session(session.id, now + Duration::seconds(60), &stats)
+            .await
+            .unwrap();
+        assert!(store.latest_sync_seq().await.unwrap() > seq);
+    }
+
+    #[tokio::test]
     async fn live_session_and_schedule_lookup() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_streamer_subscription(&add_input("200", "乃琳"))
+            .add_subscription(&add_input("200", "乃琳"))
             .await
             .expect("streamer");
         let start = Utc::now() - Duration::minutes(5);
@@ -5183,72 +6570,86 @@ mod tests {
     async fn live_revenue_summaries_include_idle_streamers_and_period_boundaries() {
         let store = SqliteStore::in_memory().await.expect("store");
         let first = store
-            .add_streamer_subscription(&add_input("301", "收入主播甲"))
+            .add_subscription(&add_input("301", "收入主播甲"))
             .await
             .expect("first streamer");
         let second = store
-            .add_streamer_subscription(&add_input("302", "收入主播乙"))
+            .add_subscription(&add_input("302", "收入主播乙"))
             .await
             .expect("second streamer");
         let idle = store
-            .add_streamer_subscription(&add_input("303", "暂无直播主播"))
+            .add_subscription(&add_input("303", "暂无直播主播"))
             .await
             .expect("idle streamer");
 
-        insert_live_revenue_session(
+        insert_revenue_session(
             &store,
             first.id,
             &first.name,
             "30101",
-            test_time("2025-12-31T15:30:00Z"),
+            parse_ts("2025-12-31T15:30:00Z").unwrap(),
             800,
         )
         .await;
-        insert_live_revenue_session(
+        insert_revenue_session(
             &store,
             first.id,
             &first.name,
             "30102",
-            test_time("2026-11-20T02:00:00Z"),
+            parse_ts("2026-11-20T02:00:00Z").unwrap(),
             400,
         )
         .await;
-        insert_live_revenue_session(
+        insert_revenue_session(
             &store,
             first.id,
             &first.name,
             "30103",
-            test_time("2026-12-01T02:00:00Z"),
+            parse_ts("2026-12-01T02:00:00Z").unwrap(),
             200,
         )
         .await;
-        insert_live_revenue_session(
+        insert_revenue_session(
             &store,
             first.id,
             &first.name,
             "30104",
-            test_time("2026-12-03T10:00:00Z"),
+            parse_ts("2026-12-03T10:00:00Z").unwrap(),
             100,
         )
         .await;
-        insert_live_revenue_session(
+        insert_revenue_session(
             &store,
             second.id,
             &second.name,
             "30201",
-            test_time("2026-12-04T00:00:00Z"),
+            parse_ts("2026-12-04T00:00:00Z").unwrap(),
             50,
         )
         .await;
 
-        let windows = RevenueWindows {
-            day: revenue_window("2026-12-03T16:00:00Z", "2026-12-04T16:00:00Z"),
-            week: revenue_window("2026-11-29T16:00:00Z", "2026-12-06T16:00:00Z"),
-            month: revenue_window("2026-11-30T16:00:00Z", "2026-12-31T16:00:00Z"),
-            year: revenue_window("2025-12-31T16:00:00Z", "2026-12-31T16:00:00Z"),
-        };
         let summaries = store
-            .list_live_revenue_summaries(windows, None)
+            .list_live_revenue_summaries(
+                RevenueWindows {
+                    day: RevenueWindow {
+                        from: parse_ts("2026-12-03T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-04T16:00:00Z").unwrap(),
+                    },
+                    week: RevenueWindow {
+                        from: parse_ts("2026-11-29T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-06T16:00:00Z").unwrap(),
+                    },
+                    month: RevenueWindow {
+                        from: parse_ts("2026-11-30T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                    year: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                },
+                None,
+            )
             .await
             .expect("revenue summaries");
         assert_eq!(summaries.len(), 3);
@@ -5283,7 +6684,27 @@ mod tests {
         assert!(idle_summary.last_updated_at.is_none());
 
         let filtered = store
-            .list_live_revenue_summaries(windows, Some(second.id))
+            .list_live_revenue_summaries(
+                RevenueWindows {
+                    day: RevenueWindow {
+                        from: parse_ts("2026-12-03T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-04T16:00:00Z").unwrap(),
+                    },
+                    week: RevenueWindow {
+                        from: parse_ts("2026-11-29T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-06T16:00:00Z").unwrap(),
+                    },
+                    month: RevenueWindow {
+                        from: parse_ts("2026-11-30T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                    year: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                },
+                Some(second.id),
+            )
             .await
             .expect("filtered revenue summary");
         assert_eq!(filtered.len(), 1);
@@ -5295,27 +6716,41 @@ mod tests {
     async fn live_revenue_week_includes_previous_year_days() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_streamer_subscription(&add_input("304", "跨年周主播"))
+            .add_subscription(&add_input("304", "跨年周主播"))
             .await
             .expect("streamer");
-        insert_live_revenue_session(
+        insert_revenue_session(
             &store,
             streamer.id,
             &streamer.name,
             "30401",
-            test_time("2025-12-30T02:00:00Z"),
+            parse_ts("2025-12-30T02:00:00Z").unwrap(),
             900,
         )
         .await;
 
-        let windows = RevenueWindows {
-            day: revenue_window("2025-12-31T16:00:00Z", "2026-01-01T16:00:00Z"),
-            week: revenue_window("2025-12-28T16:00:00Z", "2026-01-04T16:00:00Z"),
-            month: revenue_window("2025-12-31T16:00:00Z", "2026-01-31T16:00:00Z"),
-            year: revenue_window("2025-12-31T16:00:00Z", "2026-12-31T16:00:00Z"),
-        };
         let summaries = store
-            .list_live_revenue_summaries(windows, None)
+            .list_live_revenue_summaries(
+                RevenueWindows {
+                    day: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-01-01T16:00:00Z").unwrap(),
+                    },
+                    week: RevenueWindow {
+                        from: parse_ts("2025-12-28T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-01-04T16:00:00Z").unwrap(),
+                    },
+                    month: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-01-31T16:00:00Z").unwrap(),
+                    },
+                    year: RevenueWindow {
+                        from: parse_ts("2025-12-31T16:00:00Z").unwrap(),
+                        to: parse_ts("2026-12-31T16:00:00Z").unwrap(),
+                    },
+                },
+                None,
+            )
             .await
             .expect("cross-year revenue summary");
         assert_eq!(summaries.len(), 1);
@@ -5330,7 +6765,7 @@ mod tests {
     async fn live_revenue_windows_include_start_and_exclude_end() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_streamer_subscription(&add_input("305", "区间边界主播"))
+            .add_subscription(&add_input("305", "区间边界主播"))
             .await
             .expect("streamer");
         let from = parse_ts("2026-11-01T16:00:00Z").unwrap();
@@ -5341,7 +6776,7 @@ mod tests {
             ("30503", from + Duration::minutes(30), 25),
             ("30504", to, 100),
         ] {
-            insert_live_revenue_session(
+            insert_revenue_session(
                 &store,
                 streamer.id,
                 &streamer.name,
@@ -5376,10 +6811,10 @@ mod tests {
     async fn reconciles_duplicate_toast_versions_in_session_list_and_schedule() {
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
-            .add_streamer_subscription(&add_input("200", "乃琳"))
+            .add_subscription(&add_input("200", "乃琳"))
             .await
             .unwrap();
-        let start = test_time("2026-11-03T11:00:00Z");
+        let start = Utc::now() - Duration::hours(2);
         let (schedule, _) = store
             .upsert_schedule(&new_schedule(streamer.id, start))
             .await
@@ -5519,7 +6954,7 @@ mod tests {
     async fn reopening_finished_live_session_keeps_counters() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_streamer_subscription(&add_input("203", "重开主播"))
+            .add_subscription(&add_input("203", "重开主播"))
             .await
             .expect("streamer");
         let start = Utc::now() - Duration::minutes(10);
@@ -5588,7 +7023,7 @@ mod tests {
     async fn stream_restart_with_new_start_time_merges_into_previous_session() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_streamer_subscription(&add_input("205", "断流主播"))
+            .add_subscription(&add_input("205", "断流主播"))
             .await
             .expect("streamer");
         let first_start = Utc::now() - Duration::minutes(30);
@@ -5678,7 +7113,7 @@ mod tests {
     async fn stream_restart_after_merge_window_stays_a_new_session() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_streamer_subscription(&add_input("206", "换场主播"))
+            .add_subscription(&add_input("206", "换场主播"))
             .await
             .expect("streamer");
         let first_start = Utc::now() - Duration::minutes(60);
@@ -5706,7 +7141,7 @@ mod tests {
                 &streamer.name,
                 "下午场",
                 None,
-                first_start + Duration::minutes(20),
+                first_start + Duration::minutes(36),
                 Utc::now(),
             )
             .await

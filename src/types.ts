@@ -1,6 +1,16 @@
 export type DataMode = "local" | "server";
 export type ViewMode = "timeline" | "grid";
-export type SourceKind = "text" | "reserve" | "image" | "manual" | "editor" | "weekly";
+export type Platform = "bilibili" | "youtube";
+export type SourceKind = "text" | "reserve" | "image" | "manual" | "editor" | "weekly" | "live" | "youtube_community" | "youtube_live";
+
+/** 思考程度：`auto` 表示请求体不发送 `reasoning_effort` 字段。 */
+export type LlmReasoningEffort = "auto" | "low" | "medium" | "high";
+
+export const LLM_REASONING_EFFORTS: readonly LlmReasoningEffort[] = ["auto", "low", "medium", "high"];
+
+export const LLM_PARALLELISM_MIN = 1;
+
+export const LLM_PARALLELISM_MAX = 8;
 
 export interface AppSettings {
   dataMode: DataMode;
@@ -11,9 +21,15 @@ export interface AppSettings {
   notificationsEnabled: boolean;
   liveStatsEnabled: boolean;
   fertilityEnabled: boolean;
+  /** YouTube 总开关；缺省表示关闭，旧设置不会触发任何 YouTube 请求。 */
+  youtubeEnabled?: boolean;
   llmBaseUrl: string;
   llmModel: string;
   llmPromptVersion: string;
+  /** 缺省 `"auto"`：不向模型发送 `reasoning_effort`。 */
+  llmReasoningEffort?: LlmReasoningEffort;
+  /** 并行个数，合法区间 1..8；表示同时向同一个模型端点发起的请求数。 */
+  llmParallelism?: number;
   proxyPort: number | null;
 }
 
@@ -21,6 +37,30 @@ export interface SecretStatus {
   llmConfigured: boolean;
   biliConfigured: boolean;
   serverTokenConfigured: boolean;
+}
+
+export interface YoutubeCredentialStatus {
+  apiKeyConfigured: boolean;
+  apiKeyValid?: boolean | null;
+  oauthConfigured: boolean;
+  /** Google OAuth 令牌已过期；与“未授权”分开显示，但不暴露令牌内容。 */
+  oauthExpired?: boolean;
+  oauthAccount?: string | null;
+  webSessionConfigured: boolean;
+  webSessionAccount?: string | null;
+  checkedAt?: string | null;
+  lastError?: string | null;
+}
+
+export interface YoutubeOAuthStart {
+  authorizationUrl: string;
+  state?: string | null;
+  expiresInSeconds?: number;
+}
+
+export interface YoutubeWebLoginStart {
+  loginUrl?: string | null;
+  message?: string | null;
 }
 
 export interface BiliQrLoginStart {
@@ -54,30 +94,42 @@ export interface ServerBiliStatus {
 }
 
 export interface AccountSearchResult {
+  platform?: Platform;
   mid: string;
   name: string;
   avatarUrl: string;
   sign: string;
+  handle?: string | null;
+  profileUrl?: string | null;
+  uploadsPlaylistId?: string | null;
   roomId: string | null;
   fans: number;
   isLive: boolean;
+  liveUrl?: string | null;
 }
 
 export interface LinkedAccount {
   id?: number;
   streamerId?: number;
+  platform?: Platform;
   mid: string;
   name: string;
   avatarUrl: string;
+  handle?: string | null;
+  profileUrl?: string | null;
   revision?: number;
   createdAt: string;
 }
 
 export interface Streamer {
   id: number;
+  platform?: Platform;
   mid: string;
   name: string;
   avatarUrl: string;
+  handle?: string | null;
+  profileUrl?: string | null;
+  uploadsPlaylistId?: string | null;
   roomId: string | null;
   liveUrl: string | null;
   aliases: string[];
@@ -90,6 +142,7 @@ export interface Streamer {
   isLive: boolean;
   liveTitle: string | null;
   liveCover: string | null;
+  liveVideoId?: string | null;
   liveStartedAt: string | null;
   liveCheckedAt: string | null;
   linkedAccounts: LinkedAccount[];
@@ -178,9 +231,12 @@ export interface UpdateWeeklyScheduleRuleInput {
 }
 
 export interface LiveSession {
+  scheduleId?: number | null;
   id: number;
   streamerId: number;
   streamerName: string;
+  /** 后端显式提供时优先使用，缺失时才回退到 roomId 推断。 */
+  platform?: Platform;
   roomId: string;
   title: string;
   coverUrl: string | null;
@@ -202,6 +258,10 @@ export interface LiveSession {
   giftCount: number;
   superChatCount: number;
   guardCount: number;
+  /** YouTube 会员事件数；null 表示 OAuth 统计从未可用，不代表 0。 */
+  membershipCount?: number | null;
+  /** YouTube 统计可用性；null 表示旧数据或尚不可知，false 表示已明确不可用。 */
+  youtubeStatsAvailable?: boolean | null;
   reconnectCount: number;
   /** 本场由几段拼成：主播断流重开后并回同一场，段数递增。 */
   segmentCount: number;
@@ -210,6 +270,7 @@ export interface LiveSession {
   createdAt: string;
   updatedAt: string;
 }
+
 export type RevenuePeriod = "day" | "week" | "month" | "year";
 
 export type RevenueWeekMode = "calendar" | "recent7";
@@ -246,6 +307,40 @@ export interface LiveRevenueSummary {
   yearCents: number;
   lastUpdatedAt: string | null;
 }
+
+export interface LiveOnlineSample {
+  id: number;
+  sessionId: number;
+  sampledAt: string;
+  observedAt: string | null;
+  highEnergyCount: number | null;
+  collectorState: string;
+}
+
+export type LiveOnlineMetric = "bilibili_high_energy_users" | "youtube_concurrent_viewers";
+
+/** YouTube Super Chat / Super Sticker totals grouped by original currency. */
+export interface LiveSuperChatTotal {
+  currency: string | null;
+  amountMicros: number;
+  eventCount: number;
+}
+
+export interface LiveOnlineSamplesPage {
+  sessionId: number;
+  platform?: Platform;
+  metric: LiveOnlineMetric;
+  sampleIntervalSeconds: number;
+  samples: LiveOnlineSample[];
+  nextAfterId: number;
+  hasMore: boolean;
+  /** `null` means YouTube OAuth-backed collection was unavailable, not zero. */
+  membershipCount?: number | null;
+  /** `null` means the server did not report whether OAuth event collection worked. */
+  statsAvailable?: boolean | null;
+  superChatTotals?: LiveSuperChatTotal[];
+}
+
 export interface FanSnapshot {
   capturedAt: string;
   fans: number;
@@ -259,6 +354,10 @@ export interface FanHistory {
 }
 
 export interface LiveStatus {
+  scheduleId?: number | null;
+  scheduleKnown?: boolean;
+  platform?: Platform;
+  liveVideoId?: string | null;
   streamerId: number;
   mid: string;
   streamerName: string;
@@ -340,6 +439,8 @@ export interface LlmTestInput {
   apiKey?: string;
   model: string;
   promptVersion: string;
+  /** `auto` 时后端不发送 `reasoning_effort`。 */
+  reasoningEffort?: LlmReasoningEffort;
 }
 
 export interface LlmDiscoveryInput {
@@ -405,7 +506,21 @@ export interface ServerEvent {
   payload: unknown;
 }
 
+export interface LiveBroadcast {
+  id: string;
+  streamerId: number;
+  roomId: string;
+  startedAt: string;
+  lastSegmentStartedAt: string | null;
+  lastSeenAt: string;
+  offlineSince: string | null;
+  scheduleId: number | null;
+  scheduleDecided: boolean;
+  segmentCount: number;
+}
+
 export interface ServerSnapshot {
+  liveBroadcasts?: LiveBroadcast[];
   schemaVersion: number;
   subscriptions: Streamer[];
   schedules: Schedule[];
@@ -522,6 +637,7 @@ export interface WeeklyScheduleException {
 export interface ScheduleSource {
   id: number;
   scheduleId: number;
+  platform?: Platform;
   sourceKind: SourceKind;
   sourcePostId: string | null;
   sourceImageUrl: string | null;
@@ -534,6 +650,7 @@ export interface ScheduleSource {
 
 export interface SourceSuppression {
   id: number;
+  platform?: Platform;
   streamerId: number;
   sourcePostId: string;
   sourceFingerprint: string;
@@ -547,9 +664,12 @@ export interface ServerSettings {
   autoAnalyzeImages?: boolean;
   liveStatsEnabled?: boolean;
   fertilityEnabled?: boolean;
+  youtubeEnabled?: boolean;
   llmBaseUrl?: string;
   llmModel?: string;
   llmPromptVersion?: string;
+  llmReasoningEffort?: LlmReasoningEffort;
+  llmParallelism?: number;
   proxyPort?: number | null;
   revision?: number;
 }
@@ -646,7 +766,10 @@ export interface SyncAckResult {
   seq: number;
 }
 
+export type UpdateChannel = "stable" | "beta";
+
 export interface ServerUpdateSettings {
+  channel: UpdateChannel;
   autoCheckEnabled: boolean;
   autoUpdateEnabled: boolean;
   updateWindowStart: string;
@@ -657,6 +780,7 @@ export interface ServerUpdateSettings {
 export interface ServerUpdateInfo extends ServerUpdateSettings {
   currentVersion: string;
   latestVersion: string | null;
+  latestChannel: UpdateChannel | null;
   updateAvailable: boolean;
   status: string;
   phase: string;

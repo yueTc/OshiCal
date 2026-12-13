@@ -6,7 +6,7 @@
 
 B 站虚拟主播的直播日程与开播提醒工具。桌面端直接抓取 B 站动态、调用视觉模型解析日程，也可以部署一台服务端，让多台设备的日程与开播状态保持一致。
 
-![Windows](https://img.shields.io/badge/Windows-0.3.6-4c8bf5) ![Server](https://img.shields.io/badge/Server-0.3.11-4c8bf5) ![Android](https://img.shields.io/badge/Android-preview%20only-9e9e9e)
+![Windows](https://img.shields.io/badge/Windows-0.3.20-4c8bf5) ![Server](https://img.shields.io/badge/Server-0.3.28-4c8bf5) ![Android](https://img.shields.io/badge/Android-branch%20only-9e9e9e)
 
 ## 状态
 
@@ -14,11 +14,11 @@ B 站虚拟主播的直播日程与开播提醒工具。桌面端直接抓取 B 
 | --- | --- |
 | Windows 桌面端 | 可用。安装包、便携版、通知、托盘、自启、应用内更新均已交付 |
 | 服务端（Docker / 二进制） | 可用。HTTP API、WebSocket、Web UI、多设备同步、更新代理 |
-| Android | **预发布，功能未完成**。无真机验证，无后台保活、无推送、无应用内更新 |
+| Android | 未合入 main。实现在 `feat/android-client` 分支，预发布且功能未完成：无真机验证、无后台保活与推送、无应用内更新 |
 
 ## 功能
 
-- **日程抓取**：订阅主播后抓取其动态，纯文本、直播预约卡片、日程图片走同一条解析链路，写入结构化日程。无图片时才单独走文本模型，同一条动态只调用一次模型。
+- **日程抓取**：订阅主播后抓取其动态，纯文本、直播预约卡片、日程图片走同一条解析链路，写入结构化日程。正常文本与预约卡片都交给日程模型（卡片标题/描述与正文一起送模型），同一条动态只调用一次模型；模型不可用时回退到卡片里的结构化时间。
 - **日程表**：自选中日期起连续 7 天，时间线 / 日历两种视图；桌面右键、移动端长按编辑或删除；支持手动新增。
 - **开播提醒**：Windows Toast 通知 + 托盘常驻 + 可选开机自启，点击通知跳转直播间。
 - **直播状态**：启动后静默刷新并在刷新完成时同步界面，直播间入口复用同一套地址解析规则。
@@ -28,23 +28,23 @@ B 站虚拟主播的直播日程与开播提醒工具。桌面端直接抓取 B 
 - **多设备同步**：服务端为唯一数据源，客户端保存本地缓存与游标；支持本机数据推送与服务器数据覆盖。
 - **两种运行模式**：本地模式（桌面端自行抓取，本机 SQLite）与服务器模式（HTTP + WebSocket）。
 
-体积（当前构建产物）：Windows 安装包 7.8 MB，便携版 29.5 MB，服务端单文件 19 MB，Docker 镜像约 37 MB。
+体积（0.3.6 构建实测，新版本同量级）：Windows 安装包 7.8 MB，便携版 29.5 MB，服务端单文件 19 MB，Docker 镜像约 37 MB。
 
 ## 截图
 
-日程表（时间线视图），卡片标注来源类型与归属直播间：
+时间线视图，卡片标注来源类型、归属直播间，以及「固定周表 / 手动锁定」等排期标记：
 
-![直播日程](docs/screenshots/schedule.png)
+![时间线视图](docs/screenshots/schedule.png)
 
-主播库，订阅与开播通知是两个独立开关：
+日历网格视图，每天一列、栏宽可调，同一份日程换个看法：
+
+![日历网格视图](docs/screenshots/calendar.png)
+
+主播库，订阅日程、开播通知、订阅直播数据是三个独立开关，卡片上带晴日进度与粉丝数：
 
 ![主播库](docs/screenshots/creator-library.png)
 
-粉丝趋势，小时 / 日两个口径：
-
-![粉丝趋势](docs/screenshots/fan-trend.png)
-
-设置页，运行模式与多设备同步状态：
+设置页，运行模式、服务器更新与多设备同步状态：
 
 ![设置与多设备同步](docs/screenshots/settings-sync.png)
 
@@ -67,20 +67,20 @@ docs/                 设计与发布文档
 
 从 [Releases](https://github.com/yueTc/OshiCal/releases) 下载最新的 `desktop-v*`：
 
-- `OshiCal_0.3.6_x64-setup.exe`：NSIS 安装包。
+- `OshiCal_0.3.20_x64-setup.exe`：NSIS 安装包。
 - `OshiCal.exe`：便携版，单文件运行，无需 Node.js；首次启动在应用数据目录创建 SQLite 数据库。
 
 首次启动需要配置 OpenAI 兼容的模型接口，未配置时文字与图片解析不会运行。B 站动态接口存在风控，必要时在设置中填写可选的 SESSDATA。
 
-应用内更新位于「设置 → 软件更新」，使用 Tauri Updater 校验签名；GitHub 访问受限时可在同一卡片填写镜像地址（例如 `https://gh-proxy.com/`）。
+应用内更新位于「设置 → 软件更新」，可选择正式版或测试版渠道，并使用 Tauri Updater 校验签名；GitHub 访问受限时可在同一卡片填写镜像地址（例如 `https://gh-proxy.com/`）。
 
 安装包未做 Authenticode 代码签名，首次运行可能触发 SmartScreen 提示。
 
-## Android（预发布）
+## Android（未合入 main）
 
-源码与 CI 构建可用，功能未完成：没有真机安装、通知点击与扫码登录的验证记录，没有后台保活、FCM 推送与应用内更新，通知仅在应用存活期间产生。APK 由 `.github/workflows/android.yml` 分别产出 `arm64-v8a` 与 `armeabi-v7a` 两个拆分包，并在 release 构建中裁剪符号；按现有 0.3.6 universal 包分析估算，两包分别约 21 MiB 与 15 MiB（尚待新一轮 CI 实测）。侧载安装，首次启动强制服务器模式。
+安卓端的实现只存在于 `feat/android-client` 分支，尚未合并进 main。状态是预发布、功能未完成：没有真机安装、通知点击与扫码登录的验证记录，没有后台保活、FCM 推送与应用内更新，通知仅在应用存活期间产生。
 
-边界与验收清单见 [docs/22-android-client.md](docs/22-android-client.md)。
+该分支由 `.github/workflows/android.yml` 产出 APK（四个 ABI 合并打包，约 110 MB，文件名版本随分支上的 `tauri.conf.json`），侧载安装，首次启动强制服务器模式，只读服务端数据。
 
 ## 服务端部署
 
@@ -97,14 +97,14 @@ docker compose up -d --no-deps oshical
 Invoke-RestMethod http://127.0.0.1:8787/api/health
 ```
 
-镜像：`ghcr.io/yuetc/oshical-server:<版本>` / `:latest`。Web 界面在 `http://<host>:8787`，使用 Bearer Token 登录，数据持久化在 `./data`。
+镜像：`ghcr.io/yuetc/oshical-server:<版本>`；正式通道为 `:latest`，测试通道为 `:beta`。Web 界面在 `http://<host>:8787`，使用 Bearer Token 登录，数据持久化在 `./data`。
 
 ### 二进制压缩包
 
 `server-v*` Release 提供 `oshical-server-<版本>-linux-x86_64.tar.gz` 与 `-windows-x86_64.zip`，内含可执行文件、`dist/`、`.env.example`、部署说明与 `.sha256`。
 
 ```bash
-tar -xzf oshical-server-0.3.11-linux-x86_64.tar.gz -C /opt/oshical
+tar -xzf oshical-server-0.3.28-linux-x86_64.tar.gz -C /opt/oshical
 cd /opt/oshical
 cp .env.example .env && vi .env
 ./oshical-server
@@ -147,22 +147,6 @@ WantedBy=multi-user.target
 | `OSHICAL_FERTILITY_URL` | 空 | 覆盖 LAPLACE 数据抓取地址（自建中转时使用） |
 
 `compose.yaml` 另读 `OSHICAL_IMAGE` 与 `OSHICAL_PORT`。
-
-### 多用户网页端
-
-服务端内置一套多用户网页端（`/api/web/v1` + `dist-web` 静态资源）：主播日程全局共享，用户只隔离订阅、偏好、个人信息与反馈；「主播维护员」是按主播授予的单点授权，不是全局角色。
-
-```powershell
-npm run dev:webapp             # 开发：vite 在 1421，/api 代理到 127.0.0.1:8787
-npm run build:webapp           # 产物：dist-web
-$env:OSHICAL_WEB_DIR = './dist-web'
-```
-
-首次部署需要设置 `OSHICAL_ADMIN_SETUP_TOKEN`，打开 `/setup` 创建第一个管理员；创建成功后 `/setup` 永久关闭，该变量可清空。生产必须配置 `OSHICAL_PUBLIC_ORIGIN`（https）、`OSHICAL_SECRETS_KEY`（派生会话 pepper 与审计 HMAC 密钥），并把 `OSHICAL_LEGACY_API_ENABLED` 保持为 `false`，旧 `/api/*` 会统一返回 404。
-
-安全相关默认值：会话 Cookie 为 `HttpOnly` + `SameSite=Lax`（https 下自动使用 `__Host-` 前缀），写操作要求 `X-CSRF-Token` 与同源校验，口令 12–128 字符 Argon2id，验证码走服务端 Turnstile 校验，邮件走 Resend HTTP API。审计为追加式 HMAC 哈希链，库表触发器拒绝 UPDATE/DELETE。
-
-细节见 [docs/23-multiuser-web-platform-plan.md](docs/23-multiuser-web-platform-plan.md)、[docs/24-web-implementation-contract.md](docs/24-web-implementation-contract.md)、[docs/25-web-deployment.md](docs/25-web-deployment.md)。
 
 ### 服务端更新
 
@@ -212,26 +196,46 @@ npx tauri build --bundles nsis
 
 ## 发布
 
-桌面端与服务端使用独立版本号与独立标签：
+桌面端与服务端使用独立版本号、独立标签和 `stable / beta` 双更新渠道。默认发布节奏是：
+
+1. 有改动时只前进一个 PATCH 版本，例如 `0.3.20 -> 0.3.21`。
+2. 先生成测试版 `0.3.21-beta.1` 并发布；同一 PATCH 的后续测试版只递增 `beta.N`，不再次前进 PATCH。
+3. 测试通过后询问是否发布正式版；确认后把同一核心版本提升为 `0.3.21`。
+4. 正式版发布前不再前进新的 PATCH。只有用户明确要求时才允许 MINOR / MAJOR 升级。
 
 ```powershell
-node scripts/set-version.mjs desktop 0.3.7
-git tag desktop-v0.3.7
+# 默认：桌面端下一个测试版；服务端同理使用 server
+npm run version:next-beta -- desktop
+git tag desktop-v0.3.21-beta.1
+git push origin desktop-v0.3.21-beta.1
 
-node scripts/set-version.mjs server 0.3.12
-git tag server-v0.3.12
+# 仅当用户确认发布正式版后：同核心版本去掉 -beta.N，不再加 PATCH
+npm run version:promote-stable -- desktop
+git tag desktop-v0.3.21
+git push origin desktop-v0.3.21
+
+npm run version:next-beta -- server
+git tag server-v0.3.29-beta.1
+git push origin server-v0.3.29-beta.1
 ```
 
-- `desktop-v*`：构建 NSIS 安装包、更新签名与 `latest.json`。
-- `server-v*`：构建 GHCR 镜像与 Linux / Windows 二进制，并更新 `server-latest` 清单（prerelease，不覆盖桌面端的 latest）。
+- `desktop-v*`：构建 NSIS 安装包、更新签名与 `latest.json`。带 `-beta.N` 的版本标记为 prerelease，并同步到固定 `desktop-beta` 清单。
+- `server-v*`：构建 GHCR 镜像与 Linux / Windows 二进制。正式版更新 `server-latest`；测试版更新 `server-beta`，不移动 Docker `latest`。
 - 仓库需配置 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；服务端更新代理另用 `OSHICAL_SERVER_UPDATE_HMAC_KEY` 签发清单。
 
 更新地址：
 
 ```text
+# 桌面正式版 / 服务端正式版
 https://github.com/yueTc/OshiCal/releases/latest/download/latest.json
 https://github.com/yueTc/OshiCal/releases/download/server-latest/latest-server.json
+
+# 桌面测试版 / 服务端测试版
+https://github.com/yueTc/OshiCal/releases/download/desktop-beta/latest-beta.json
+https://github.com/yueTc/OshiCal/releases/download/server-beta/latest-server.json
 ```
+
+客户端和服务端设置页均可选择正式版或测试版渠道。测试版渠道会同时比较正式版与测试版清单，并按 SemVer 选择更高版本，因此支持正式版升测试版，也支持测试版在正式版更高时切回正式版；不会自动降级。
 
 设计与回滚流程见 [docs/11-github-release-and-updater-plan.md](docs/11-github-release-and-updater-plan.md)。
 
@@ -283,10 +287,48 @@ https://github.com/yueTc/OshiCal/releases/download/server-latest/latest-server.j
 - [docs/20-release-server-0.3.10.md](docs/20-release-server-0.3.10.md)
 - [docs/21-release-desktop-0.3.6.md](docs/21-release-desktop-0.3.6.md)
 - [docs/21-release-server-0.3.11.md](docs/21-release-server-0.3.11.md)
-- [docs/22-android-client.md](docs/22-android-client.md)
-- [docs/23-multiuser-web-platform-plan.md](docs/23-multiuser-web-platform-plan.md)
-- [docs/24-web-implementation-contract.md](docs/24-web-implementation-contract.md)
-- [docs/25-web-deployment.md](docs/25-web-deployment.md)
+- [docs/22-release-server-0.3.12.md](docs/22-release-server-0.3.12.md)
+- [docs/23-hotfix-updater-semver.md](docs/23-hotfix-updater-semver.md)
+- [docs/24-release-server-0.3.13.md](docs/24-release-server-0.3.13.md)
+- [docs/25-release-desktop-0.3.7.md](docs/25-release-desktop-0.3.7.md)
+- [docs/26-release-server-0.3.14.md](docs/26-release-server-0.3.14.md)
+- [docs/27-release-desktop-0.3.8.md](docs/27-release-desktop-0.3.8.md)
+- [docs/28-release-server-0.3.15.md](docs/28-release-server-0.3.15.md)
+- [docs/30-release-server-0.3.16.md](docs/30-release-server-0.3.16.md)
+- [docs/31-release-server-0.3.17.md](docs/31-release-server-0.3.17.md)
+- [docs/32-release-server-0.3.18.md](docs/32-release-server-0.3.18.md)
+- [docs/29-release-desktop-0.3.9.md](docs/29-release-desktop-0.3.9.md)
+- [docs/33-release-desktop-0.3.10.md](docs/33-release-desktop-0.3.10.md)
+- [docs/34-release-server-0.3.19.md](docs/34-release-server-0.3.19.md)
+- [docs/35-release-desktop-0.3.11.md](docs/35-release-desktop-0.3.11.md)
+- [docs/36-release-server-0.3.20.md](docs/36-release-server-0.3.20.md)
+- [docs/37-release-desktop-0.3.12.md](docs/37-release-desktop-0.3.12.md)
+- [docs/38-design-single-call-accounts.md](docs/38-design-single-call-accounts.md)
+- [docs/39-release-server-0.3.21.md](docs/39-release-server-0.3.21.md)
+- [docs/40-release-desktop-0.3.13.md](docs/40-release-desktop-0.3.13.md)
+- [docs/41-release-server-0.3.22.md](docs/41-release-server-0.3.22.md)
+- [docs/42-release-desktop-0.3.14.md](docs/42-release-desktop-0.3.14.md)
+- [docs/43-release-server-0.3.23.md](docs/43-release-server-0.3.23.md)
+- [docs/44-release-desktop-0.3.15.md](docs/44-release-desktop-0.3.15.md)
+- [docs/45-release-server-0.3.24.md](docs/45-release-server-0.3.24.md)
+- [docs/46-release-desktop-0.3.16.md](docs/46-release-desktop-0.3.16.md)
+- [docs/47-release-server-0.3.25.md](docs/47-release-server-0.3.25.md)
+- [docs/48-release-desktop-0.3.17.md](docs/48-release-desktop-0.3.17.md)
+- [docs/49-release-server-0.3.26.md](docs/49-release-server-0.3.26.md)
+- [docs/50-release-desktop-0.3.18.md](docs/50-release-desktop-0.3.18.md)
+- [docs/51-release-server-0.3.27.md](docs/51-release-server-0.3.27.md)
+- [docs/52-release-desktop-0.3.19.md](docs/52-release-desktop-0.3.19.md)
+- [docs/53-release-server-0.3.28.md](docs/53-release-server-0.3.28.md)
+- [docs/54-release-desktop-0.3.20.md](docs/54-release-desktop-0.3.20.md)
+
+## 参与贡献
+
+欢迎提交 Issue 与 Pull Request。
+
+- **Bug 反馈 / 功能建议**：提到 [GitHub Issues](https://github.com/yueTc/OshiCal/issues)，写清版本号、系统环境与复现步骤；截图或日志能省掉来回追问。
+- **提交 PR**：从 `main` 拉分支，改完把 PR 提到 `main`。一个 PR 只做一件事，说明改动动机、实现思路与验证方式；涉及前端或 Rust 侧的改动需能通过 CI 里的单测与构建。
+- **安全问题**：报告前先核对上文「安全」与「已知限制」两节、以及 [docs/07-known-issues.md](docs/07-known-issues.md) 里核对已经列出的结论与尚未验证的部分，避免重复。
+- **交流**：欢迎到 [LinuxDO 社区](https://linux.do/) 交流 AI 工具与提示词的使用心得。
 
 ## 赞助
 

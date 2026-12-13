@@ -1,0 +1,36 @@
+name: Desktop sticky header preview
+
+on:
+  push:
+    branches: [codex/desktop-sticky-header]
+    paths: [.github/workflows/desktop-sticky-preview.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: npm ci
+      - name: Prepare desktop preview version
+        run: npm run version:next-beta -- desktop
+      - name: Build Windows installer
+        run: npm run build:desktop -- --target x86_64-pc-windows-msvc --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OshiCal-0.4.3-beta.6-Windows-x64-preview
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/OshiCal_0.4.3-beta.6_x64-setup.exe
+          if-no-files-found: error

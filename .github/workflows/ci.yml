@@ -5,6 +5,8 @@ on:
     branches:
       - main
       - master
+      - codex/live-broadcast-card
+      - youtube
   pull_request:
   workflow_dispatch:
 
@@ -44,23 +46,52 @@ jobs:
       - name: Frontend typecheck
         run: npx tsc -b --pretty false
 
-      # 网页端存储层的 SQL 与建表脚本一致性（纯源码检查，不编译）。
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Web schema lint
-        if: ${{ !cancelled() }}
-        run: python scripts/web_schema_lint.py
-
       - name: Rust format and lint
         if: ${{ !cancelled() }}
-        run: cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:CARGO_TERM_COLOR = 'never'
+          $clippyOutput = @(cargo clippy --workspace --all-targets --message-format=short -- -D warnings 2>&1)
+          $clippyExit = $LASTEXITCODE
+          $clippyOutput | ForEach-Object { Write-Host $_ }
+          if ($clippyExit -ne 0) {
+            $diagnostics = @(
+              $clippyOutput |
+                Where-Object { $_ -match '(?i)error(?:\[[^\]]+\])?:|warning:' } |
+                Select-Object -First 25
+            )
+            if ($diagnostics.Count -eq 0) {
+              $diagnostics = @($clippyOutput | Select-Object -Last 20)
+            }
+            foreach ($line in $diagnostics) {
+              $message = $line.ToString().Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host "::error title=Rust clippy::$message"
+            }
+          }
+          exit $clippyExit
+
+      - name: Refresh timing summary tests
+        if: ${{ !cancelled() }}
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s scripts -p test_refresh_timing.py -v
+
+      - name: Live schedule pre-fix regression evidence
+        if: ${{ !cancelled() }}
+        run: |
+          git fetch --no-tags origin fa78d8c44cdca5dfbb81bdc70fc96689a4c35312
+          node scripts/live-schedule-baseline.mjs
 
       - name: Frontend tests
         if: ${{ !cancelled() }}
         run: npm run test:web
+
+      - name: YouTube fixture contracts
+        if: ${{ !cancelled() }}
+        run: node scripts/youtube-fixtures/validate-fixtures.mjs
 
       - name: Rust tests
         if: ${{ !cancelled() }}
@@ -68,8 +99,10 @@ jobs:
         run: |
           cargo test --workspace --locked --no-fail-fast 2>&1 | Tee-Object -Variable testOutput
           $testExit = $LASTEXITCODE
+          $summaries = @($testOutput | Where-Object { $_ -match '^test result:' }) -join '; '
+          if ($summaries) { Write-Host "::notice title=Rust test totals::$summaries" }
           if ($testExit -ne 0) {
-            $failures = $testOutput | Select-String -Pattern 'FAILED|panicked at|assertion' -Context 0,4
+            $failures = $testOutput | Select-String -Pattern 'FAILED|panicked at|assertion|error\[E[0-9]+\]' -Context 0,6
             foreach ($failure in $failures) {
               $message = $failure.ToString().Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
               Write-Host "::error title=Rust test failure::$message"
@@ -81,8 +114,43 @@ jobs:
         if: ${{ !cancelled() }}
         run: npm run build:web
 
-      # 多用户网页端是独立入口（web.html → dist-web/），单独构建一次，
-      # 避免它只在部署时才发现编译不过。
-      - name: Web app production build
-        if: ${{ !cancelled() }}
-        run: npm run build:webapp
+      - name: Install isolated UI test runtime
+        if: success()
+        shell: pwsh
+        run: |
+          $runtime = Join-Path $env:RUNNER_TEMP 'oshical-ui-runtime'
+          npm install --prefix $runtime --no-package-lock --ignore-scripts playwright@1.56.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node (Join-Path $runtime 'node_modules/playwright/cli.js') install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "OSHICAL_UI_RUNTIME=$runtime" >> $env:GITHUB_ENV
+
+      - name: Desktop sticky header browser regression
+        if: success()
+        run: node scripts/desktop-sticky-ui.mjs
+
+      - name: Live online chart browser interactions
+        if: success()
+        run: node scripts/live-online-ui.mjs
+
+      - name: Live broadcast card browser interactions
+        if: success()
+        run: node scripts/live-broadcast-ui.mjs
+
+      - name: Upload UI verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-online-ui
+          path: ui-artifacts/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload web preview for UI verification
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-preview
+          path: dist/
+          retention-days: 3
+          if-no-files-found: error

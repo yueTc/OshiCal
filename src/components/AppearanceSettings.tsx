@@ -92,7 +92,6 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
           <div className="appearance-transparency-head">
             <div>
               <strong>材质透明度</strong>
-              <span>调低更实、更易读；调高能透出更多桌面背景，建议保持在 20%–60%。</span>
             </div>
             <output htmlFor="appearance-transparency">{value.transparency}%</output>
           </div>
@@ -203,7 +202,9 @@ export default function AppearanceSettingsPanel({ value, onChange }: AppearanceS
             type="button"
             className="button secondary appearance-reset"
             onClick={() => onChange({
-              ...DEFAULT_APPEARANCE,
+              ...value,
+              preset: DEFAULT_APPEARANCE.preset,
+              transparency: DEFAULT_APPEARANCE.transparency,
               custom: { ...DEFAULT_APPEARANCE.custom },
             })}
           >

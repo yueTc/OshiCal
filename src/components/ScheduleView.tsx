@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties } from "react";
 import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent } from "react";
 import { flushSync } from "react-dom";
+import { LiveDataModal } from "./LiveDataModal";
 import { differenceInCalendarDays } from "date-fns";
 import {
   ChevronLeft,
@@ -12,7 +13,6 @@ import {
   Grid3X3,
   GripVertical,
   List,
-  LoaderCircle,
   Minus,
   MonitorPlay,
   MoreHorizontal,
@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import type {
   LiveSession,
+  LiveOnlineSamplesPage,
   LiveStatus,
   NewScheduleInput,
   Schedule,
@@ -35,87 +36,12 @@ import type {
 import { addDays, eventDayKey, inputDateTime, localDateKey, rangeAroundDays, rollingDays, timeLabel } from "../lib/dates";
 import { explainError, openExternalUrl } from "../lib/api";
 import { matchLiveSchedules } from "../lib/live-schedule";
+import { resolveScheduleRoomUrl } from "../lib/schedule-room";
 import { useStickyHeader } from "../lib/sticky-header";
+import { captureMenuScroll } from "../lib/menu-scroll";
 import { timelineAnchorCompensation, timelineDragScrollTop, visibleTimelineDayKeys } from "../lib/timeline-layout";
 import { Avatar, EmptyState, ErrorBanner, Modal, SubscriptionSelect } from "./ui";
 
-function formatLiveDuration(seconds: number): string {
-  if (seconds < 60) return `${Math.max(0, seconds)}s`;
-  const hours = seconds / 3600;
-  if (hours >= 1) return `${hours.toFixed(1)}h`;
-  return `${Math.max(1, Math.round(seconds / 60))}m`;
-}
-
-function formatMoney(cents: number): string {
-  return `¥${(cents / 100).toFixed(1)}`;
-}
-
-function formatCount(value: number): string {
-  if (value >= 10000) return `${(value / 10000).toFixed(1)}万`;
-  return value.toLocaleString("zh-CN");
-}
-
-function formatLiveTime(value: string): string {
-  return new Date(value).toLocaleString("zh-CN", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function liveCollectionFailed(session: LiveSession): boolean {
-  return session.reconnectCount > 0
-    && session.peakHighEnergy === 0
-    && session.danmakuCount === 0
-    && session.giftCount === 0
-    && session.superChatCount === 0
-    && session.guardCount === 0;
-}
-
-// @decision LIVE-QUALITY-1 “部分缺失”是整场标记：任意一次掉线重连、任意一个无法解析的
-// 弹幕包、任意一条缺少 UID 的礼物都会把整场降级，所以徽标必须带上原因，否则用户只会看到
-// 一堆正常数字旁边挂着一个没有解释的“部分缺失”。
-// 断流重开现在会并回同一场（segmentCount > 1），这同样是一次真实的数据空洞，要一起报出来。
-function liveInterruptions(session: LiveSession): number {
-  return Math.max(0, (session.segmentCount ?? 1) - 1);
-}
-
-function liveQualityLabel(session: LiveSession): string {
-  if (liveCollectionFailed(session)) return "采集失败";
-  if (session.dataQuality === "complete") return "数据完整";
-  if (session.dataQuality === "partial") {
-    const reasons: string[] = [];
-    if (session.reconnectCount > 0) reasons.push(`重连 ${session.reconnectCount} 次`);
-    const interruptions = liveInterruptions(session);
-    if (interruptions > 0) reasons.push(`断流 ${interruptions} 次`);
-    return reasons.length > 0 ? `部分缺失 · ${reasons.join(" · ")}` : "部分缺失";
-  }
-  return "采集中";
-}
-
-function liveQualityDetail(session: LiveSession): string {
-  if (liveCollectionFailed(session)) {
-    return "弹幕连接始终没有建立：营收、付费人数、互动人数和弹幕不可用，时长仍来自直播状态轮询。";
-  }
-  if (session.dataQuality === "complete") return "弹幕采集全程在线，事件类指标完整。";
-  if (session.dataQuality === "partial") {
-    const reasons: string[] = [];
-    if (session.reconnectCount > 0) reasons.push(`重连 ${session.reconnectCount} 次`);
-    const interruptions = liveInterruptions(session);
-    if (interruptions > 0) {
-      reasons.push(`断流重开 ${interruptions} 次（已合并为同一场，共 ${session.segmentCount} 段）`);
-    }
-    if (reasons.length > 0) {
-      return `采集期间${reasons.join("、")}，断线窗口内的弹幕和礼物可能没有被计入，数值偏保守。`;
-    }
-    if (session.collectorState === "active" || session.collectorState === "reconnecting") {
-      return "采集端仍在统计这场直播，数字会继续增长。";
-    }
-    return "采集过程中出现过无法解析的数据包或缺少 UID 的事件，个别指标可能偏低。";
-  }
-  return "采集端正在统计，直播结束后给出完整度。";
-}
 type ViewMode = "timeline" | "grid";
 
 const CALENDAR_BUFFER_BEFORE = 14;
@@ -174,6 +100,7 @@ interface ScheduleActions {
   update: (schedule: Schedule, update: UpdateScheduleInput) => Promise<Schedule>;
   remove: (schedule: Schedule) => Promise<void>;
   liveSession: (scheduleId: number) => Promise<LiveSession | null>;
+  liveOnlineSamples: (sessionId: number, afterId: number, signal?: AbortSignal) => Promise<LiveOnlineSamplesPage>;
   refresh: () => Promise<void>;
 }
 
@@ -196,6 +123,9 @@ const SOURCE_LABELS: Record<SourceKind, string> = {
   manual: "手动",
   editor: "文本",
   weekly: "固定周表",
+  live: "开播补录",
+  youtube_community: "YouTube 社区",
+  youtube_live: "YouTube 预约",
 };
 
 const SOURCE_CLASS: Record<SourceKind, string> = {
@@ -205,6 +135,9 @@ const SOURCE_CLASS: Record<SourceKind, string> = {
   manual: "source-manual",
   editor: "source-text",
   weekly: "source-weekly",
+  live: "source-reserve",
+  youtube_community: "source-youtube-community",
+  youtube_live: "source-youtube-live",
 };
 
 function createManualSourceIdentity(): string {
@@ -246,6 +179,8 @@ function emptyDraft(subscriptions: Streamer[]): Draft {
 
 export default function ScheduleView({
   active,
+  showSourceBadge,
+  showRoomOwnerBadge,
   subscriptions,
   liveStatuses,
   actions,
@@ -253,6 +188,8 @@ export default function ScheduleView({
   onError,
 }: {
   active: boolean;
+  showSourceBadge: boolean;
+  showRoomOwnerBadge: boolean;
   subscriptions: Streamer[];
   liveStatuses: LiveStatus[];
   actions: ScheduleActions;
@@ -271,6 +208,7 @@ export default function ScheduleView({
   const [draft, setDraft] = useState<Draft | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [menu, setMenu] = useState<{ schedule: Schedule; x: number; y: number } | null>(null);
+  const menuScrollChangedRef = useRef<() => boolean>(() => false);
   const [liveModal, setLiveModal] = useState<{
     schedule: Schedule;
     session: LiveSession | null;
@@ -644,7 +582,8 @@ export default function ScheduleView({
       captureTimelineTopAnchor();
       scheduleTimelineMeasurement();
     };
-    const onWindowScroll = () => {
+    const main = viewport.closest(".main-content");
+    const onPageScroll = () => {
       scheduleTimelineMeasurement();
     };
     const onWindowResize = () => {
@@ -653,11 +592,13 @@ export default function ScheduleView({
       scheduleTimelineMeasurement();
     };
     viewport.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("scroll", onWindowScroll, { passive: true });
+    main?.addEventListener("scroll", onPageScroll, { passive: true });
+    window.addEventListener("scroll", onPageScroll, { passive: true });
     window.addEventListener("resize", onWindowResize);
     return () => {
       viewport.removeEventListener("scroll", onScroll);
-      window.removeEventListener("scroll", onWindowScroll);
+      main?.removeEventListener("scroll", onPageScroll);
+      window.removeEventListener("scroll", onPageScroll);
       window.removeEventListener("resize", onWindowResize);
     };
   }, [
@@ -759,11 +700,14 @@ export default function ScheduleView({
 
   useEffect(() => {
     const close = () => setMenu(null);
+    const closeOnScroll = () => {
+      if (menuScrollChangedRef.current()) setMenu(null);
+    };
     window.addEventListener("click", close);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("scroll", closeOnScroll, true);
     return () => {
       window.removeEventListener("click", close);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("scroll", closeOnScroll, true);
     };
   }, []);
 
@@ -956,18 +900,12 @@ export default function ScheduleView({
     }
   }
 
-  // @decision LIVE-ROOM-1 进入直播间统一按 日程直播间地址 → 主播直播间地址 → 主播房间号 解析，
-  // 点击卡片和右键菜单共用同一个目标，避免两条入口落到不同房间。
+  // Both the card and its context menu use the same room-resolution policy.
   function resolveRoomUrl(schedule: Schedule): string | null {
-    if (schedule.roomUrl) {
-      return schedule.roomUrl;
-    }
-    const streamer = subscriptions.find((value) => value.id === schedule.streamerId);
-    if (streamer?.liveUrl) {
-      return streamer.liveUrl;
-    }
-    const roomId = streamer?.roomId ?? schedule.roomOwnerMid;
-    return roomId ? `https://live.bilibili.com/${roomId}` : null;
+    return resolveScheduleRoomUrl(
+      schedule,
+      subscriptions.find((value) => value.id === schedule.streamerId),
+    );
   }
 
   async function enterLiveRoom(schedule: Schedule) {
@@ -1054,6 +992,7 @@ export default function ScheduleView({
     }
   }
   function showMenu(schedule: Schedule, x: number, y: number) {
+    menuScrollChangedRef.current = captureMenuScroll(document.elementFromPoint(x, y) ?? pageRef.current);
     setMenu({ schedule, x, y });
   }
 
@@ -1292,6 +1231,8 @@ export default function ScheduleView({
     const participants = schedule.participants ?? [];
     const isGroup = participants.length > 1;
     const displayName = isGroup ? participants.join(" × ") : schedule.streamerName;
+    const showRoomOwner = showRoomOwnerBadge && Boolean(schedule.roomOwnerName);
+    const showMetadata = showSourceBadge || showRoomOwner || schedule.manualLocked || schedule.sourceChanged;
     return (
       <article
         key={schedule.id}
@@ -1361,18 +1302,22 @@ export default function ScheduleView({
             ) : null}
             <h3>{schedule.title}</h3>
           </div>
-          <div className="schedule-meta">
-            <span className={`source-badge ${SOURCE_CLASS[schedule.sourceKind]}`}>
-              {SOURCE_LABELS[schedule.sourceKind] ?? schedule.sourceKind}
-            </span>
-            {schedule.roomOwnerName ? (
-              <span className="tiny-badge room-owner" title="直播间所属账号">
-                直播间：{schedule.roomOwnerName}
-              </span>
-            ) : null}
-            {schedule.manualLocked ? <span className="tiny-badge">手动锁定</span> : null}
-            {schedule.sourceChanged ? <span className="tiny-badge warning">来源有变化</span> : null}
-          </div>
+          {showMetadata ? (
+            <div className="schedule-meta">
+              {showSourceBadge ? (
+                <span className={`source-badge ${SOURCE_CLASS[schedule.sourceKind]}`}>
+                  {SOURCE_LABELS[schedule.sourceKind] ?? schedule.sourceKind}
+                </span>
+              ) : null}
+              {showRoomOwner ? (
+                <span className="tiny-badge room-owner" title="直播间所属账号">
+                  直播间：{schedule.roomOwnerName}
+                </span>
+              ) : null}
+              {schedule.manualLocked ? <span className="tiny-badge">手动锁定</span> : null}
+              {schedule.sourceChanged ? <span className="tiny-badge warning">来源有变化</span> : null}
+            </div>
+          ) : null}
         </div>
         <button
           className="icon-button card-more"
@@ -1392,7 +1337,6 @@ export default function ScheduleView({
   const rangeText = rangeDays.length === 1
     ? `${rangeDays[0].getMonth() + 1}月${rangeDays[0].getDate()}日`
     : `${rangeDays[0].getMonth() + 1}月${rangeDays[0].getDate()}日 - ${rangeDays[rangeDays.length - 1].getMonth() + 1}月${rangeDays[rangeDays.length - 1].getDate()}日`;
-  const liveEventsUnavailable = liveModal?.session ? liveCollectionFailed(liveModal.session) : false;
   const menuProfileMid = menu ? resolveProfileMid(menu.schedule) : null;
 
   return (
@@ -1401,116 +1345,116 @@ export default function ScheduleView({
         ref={scheduleStickyRef}
         className={`sticky-page-header schedule-sticky ${scheduleStickyPinned ? "is-pinned" : ""}`}
       >
-      <header className="page-header schedule-toolbar">
-        <div>
-          <h1 className="schedule-title">直播日程</h1>
-          <p className="page-subtitle" aria-live="polite">{rangeText} · {viewMode === "grid" ? `${visibleDays.length} 天 · 左右拖动浏览` : `${Math.max(1, timelineVisibleDays.length)} 天 · 上下拖动浏览`}</p>
-        </div>
-        <div className="toolbar-actions">
-          {viewMode === "timeline" ? (
-            <div className="calendar-width-control" role="group" aria-label="调整每行日程数量">
-              <span className="calendar-width-label timeline-columns-label">每行</span>
+        <header className="page-header schedule-toolbar">
+          <div>
+            <h1 className="schedule-title">直播日程</h1>
+            <p className="page-subtitle" aria-live="polite">{rangeText} · {viewMode === "grid" ? `${visibleDays.length} 天 · 左右拖动浏览` : `${Math.max(1, timelineVisibleDays.length)} 天 · 上下拖动浏览`}</p>
+          </div>
+          <div className="toolbar-actions">
+            {viewMode === "timeline" ? (
+              <div className="calendar-width-control" role="group" aria-label="调整每行日程数量">
+                <span className="calendar-width-label timeline-columns-label">每行</span>
+                <button
+                  type="button"
+                  onClick={() => changeTimelineColumns(-1)}
+                  disabled={effectiveTimelineColumns <= TIMELINE_COLUMNS_MIN}
+                  title="减少每行日程"
+                  aria-label="减少每行日程数量"
+                >
+                  <Minus size={14} />
+                </button>
+                <strong className="calendar-control-value">{effectiveTimelineColumns}</strong>
+                <button
+                  type="button"
+                  onClick={() => changeTimelineColumns(1)}
+                  disabled={effectiveTimelineColumns >= timelineColumnsMax}
+                  title="增加每行日程"
+                  aria-label="增加每行日程数量"
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
+            ) : (
+              <div className="calendar-width-control" role="group" aria-label="调整日历栏宽">
+                <span className="calendar-width-label">栏宽</span>
+                <button
+                  type="button"
+                  onClick={() => changeGridDayWidth(-GRID_DAY_WIDTH_STEP)}
+                  disabled={gridDayWidth <= GRID_DAY_WIDTH_MIN}
+                  title="缩窄栏宽"
+                  aria-label="缩窄栏宽"
+                >
+                  <Minus size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => changeGridDayWidth(GRID_DAY_WIDTH_STEP)}
+                  disabled={gridDayWidth >= GRID_DAY_WIDTH_MAX}
+                  title="加宽栏宽"
+                  aria-label="加宽栏宽"
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
+            )}
+            <div className="segmented" aria-label="视图模式">
               <button
                 type="button"
-                onClick={() => changeTimelineColumns(-1)}
-                disabled={effectiveTimelineColumns <= TIMELINE_COLUMNS_MIN}
-                title="减少每行日程"
-                aria-label="减少每行日程数量"
+                className={viewMode === "timeline" ? "active" : ""}
+                onClick={() => changeViewMode("timeline")}
+                aria-label="切换到时间线"
+                aria-pressed={viewMode === "timeline"}
+                title="时间线"
               >
-                <Minus size={14} />
+                <List size={17} />
               </button>
-              <strong className="calendar-control-value">{effectiveTimelineColumns}</strong>
               <button
                 type="button"
-                onClick={() => changeTimelineColumns(1)}
-                disabled={effectiveTimelineColumns >= timelineColumnsMax}
-                title="增加每行日程"
-                aria-label="增加每行日程数量"
+                className={viewMode === "grid" ? "active" : ""}
+                onClick={() => changeViewMode("grid")}
+                aria-label="切换到日历网格"
+                aria-pressed={viewMode === "grid"}
+                title="日历网格"
               >
-                <Plus size={14} />
+                <Grid3X3 size={17} />
               </button>
             </div>
-          ) : (
-            <div className="calendar-width-control" role="group" aria-label="调整日历栏宽">
-              <span className="calendar-width-label">栏宽</span>
-              <button
-                type="button"
-                onClick={() => changeGridDayWidth(-GRID_DAY_WIDTH_STEP)}
-                disabled={gridDayWidth <= GRID_DAY_WIDTH_MIN}
-                title="缩窄栏宽"
-                aria-label="缩窄栏宽"
-              >
-                <Minus size={14} />
-              </button>
-              <button
-                type="button"
-                onClick={() => changeGridDayWidth(GRID_DAY_WIDTH_STEP)}
-                disabled={gridDayWidth >= GRID_DAY_WIDTH_MAX}
-                title="加宽栏宽"
-                aria-label="加宽栏宽"
-              >
-                <Plus size={14} />
-              </button>
-            </div>
-          )}
-          <div className="segmented" aria-label="视图模式">
-            <button
-              type="button"
-              className={viewMode === "timeline" ? "active" : ""}
-              onClick={() => changeViewMode("timeline")}
-              aria-label="切换到时间线"
-              aria-pressed={viewMode === "timeline"}
-              title="时间线"
-            >
-              <List size={17} />
+            <button className="button secondary" onClick={() => navigateToDate(new Date())}>
+              <RotateCcw size={16} />
+              回到今天
             </button>
-            <button
-              type="button"
-              className={viewMode === "grid" ? "active" : ""}
-              onClick={() => changeViewMode("grid")}
-              aria-label="切换到日历网格"
-              aria-pressed={viewMode === "grid"}
-              title="日历网格"
-            >
-              <Grid3X3 size={17} />
+            <button className="button secondary" onClick={() => void refresh()} disabled={refreshing}>
+              <RefreshCw size={16} className={refreshing ? "spin" : ""} />
+              刷新
+            </button>
+            <button className="button primary" onClick={openCreate} disabled={!subscriptions.length}>
+              <Plus size={17} />
+              新增日程
             </button>
           </div>
-          <button className="button secondary" onClick={() => navigateToDate(new Date())}>
-            <RotateCcw size={16} />
-            回到今天
-          </button>
-          <button className="button secondary" onClick={() => void refresh()} disabled={refreshing}>
-            <RefreshCw size={16} className={refreshing ? "spin" : ""} />
-            刷新
-          </button>
-          <button className="button primary" onClick={openCreate} disabled={!subscriptions.length}>
-            <Plus size={17} />
-            新增日程
-          </button>
-        </div>
-      </header>
+        </header>
 
-      <div className="day-navigator">
-        <button className="icon-button" onClick={() => shiftAnchor(-1)} aria-label="前移一天">
-          <ChevronLeft size={19} />
-        </button>
-        <div className="day-strip" style={{ gridTemplateColumns: `repeat(${stripDays.length}, minmax(56px, 1fr))` }}>
-          {stripDays.map((day, index) => (
-            <button
-              key={localDateKey(day)}
-              className={`day-pill ${index === 0 ? "active" : ""}`}
-              aria-current={index === 0 ? "date" : undefined}
-              onClick={() => navigateToDate(day)}
-            >
-              <span>{["日", "一", "二", "三", "四", "五", "六"][day.getDay()]}</span>
-              <strong>{day.getDate()}</strong>
-            </button>
-          ))}
+        <div className="day-navigator">
+          <button className="icon-button" onClick={() => shiftAnchor(-1)} aria-label="前移一天">
+            <ChevronLeft size={19} />
+          </button>
+          <div className="day-strip" style={{ gridTemplateColumns: `repeat(${stripDays.length}, minmax(56px, 1fr))` }}>
+            {stripDays.map((day, index) => (
+              <button
+                key={localDateKey(day)}
+                className={`day-pill ${index === 0 ? "active" : ""}`}
+                aria-current={index === 0 ? "date" : undefined}
+                onClick={() => navigateToDate(day)}
+              >
+                <span>{["日", "一", "二", "三", "四", "五", "六"][day.getDay()]}</span>
+                <strong>{day.getDate()}</strong>
+              </button>
+            ))}
+          </div>
+          <button className="icon-button" onClick={() => shiftAnchor(1)} aria-label="后移一天">
+            <ChevronRight size={19} />
+          </button>
         </div>
-        <button className="icon-button" onClick={() => shiftAnchor(1)} aria-label="后移一天">
-          <ChevronRight size={19} />
-        </button>
-      </div>
       </div>
 
       <div
@@ -1520,7 +1464,6 @@ export default function ScheduleView({
           if (event.target === event.currentTarget) setViewEnterAnimation(false);
         }}
       >
-
       {error ? <ErrorBanner message={error} onRetry={() => void load(true)} /> : null}
 
       {loading ? (
@@ -1674,60 +1617,16 @@ export default function ScheduleView({
       ) : null}
 
       {liveModal ? (
-        <Modal
-          title="直播数据"
+        <LiveDataModal
+          key={liveModal.schedule.id}
+          session={liveModal.session}
+          loading={liveModal.loading}
+          streamerAvatar={liveModal.schedule.streamerAvatar}
+          streamerName={liveModal.schedule.streamerName}
+          title={liveModal.schedule.title}
+          loadPage={actions.liveOnlineSamples}
           onClose={closeLiveData}
-          wide
-          footer={<button className="button secondary" onClick={closeLiveData}>关闭</button>}
-        >
-          {liveModal.loading ? (
-            <div className="live-stats-loading"><LoaderCircle className="spin" size={24} />正在读取直播数据…</div>
-          ) : liveModal.session ? (
-            <div className="live-stats-panel">
-              <div className="live-stats-head">
-                <Avatar url={liveModal.schedule.streamerAvatar} name={liveModal.schedule.streamerName} size="md" />
-                <div>
-                  <strong>{liveModal.session.title || liveModal.schedule.title}</strong>
-                  <span>
-                    {formatLiveTime(liveModal.session.startedAt)}
-                    {liveModal.session.endedAt ? ` - ${formatLiveTime(liveModal.session.endedAt)}` : " · 直播中"}
-                  </span>
-                </div>
-                <em
-                  className={`live-data-quality ${liveEventsUnavailable ? "failed" : liveModal.session.dataQuality}`}
-                  title={liveQualityDetail(liveModal.session)}
-                >
-                  {liveQualityLabel(liveModal.session)}
-                </em>
-              </div>
-              <div className="live-stat-grid">
-                <div><span>时长</span><strong>{formatLiveDuration(liveModal.session.durationSeconds)}</strong></div>
-                <div><span>营收(估)</span><strong>{liveEventsUnavailable ? "—" : formatMoney(liveModal.session.revenueCents)}</strong></div>
-                <div><span>付费人数(估)</span><strong>{liveEventsUnavailable ? "—" : formatCount(liveModal.session.paidUserCount)}</strong></div>
-                <div><span>最高同时在线</span><strong>{liveModal.session.peakHighEnergy > 0 ? formatCount(liveModal.session.peakHighEnergy) : "—"}</strong></div>
-                <div><span>互动人数(估)</span><strong>{liveEventsUnavailable ? "—" : formatCount(liveModal.session.interactiveUserCount)}</strong></div>
-                <div><span>弹幕</span><strong>{liveEventsUnavailable ? "—" : formatCount(liveModal.session.danmakuCount)}</strong></div>
-              </div>
-              <div className="live-revenue-breakdown">
-                <span>礼物 {liveEventsUnavailable ? "—" : formatMoney(liveModal.session.giftRevenueCents)}</span>
-                <span>SC {liveEventsUnavailable ? "—" : formatMoney(liveModal.session.superChatRevenueCents)}</span>
-                <span title="按平台通知逐笔对账，遇到缺失或冲突时沿用原金额">
-                  舰长 {liveEventsUnavailable ? "—" : formatMoney(liveModal.session.guardRevenueCents)}
-                </span>
-              </div>
-              {liveEventsUnavailable ? (
-                <p className="form-hint live-stats-error-note">
-                  本次未能建立 B 站弹幕采集连接（重试 {formatCount(liveModal.session.reconnectCount)} 次），事件类指标不可用；时长仍来自直播状态轮询。
-                </p>
-              ) : null}
-            </div>
-          ) : (
-            <EmptyState
-              title="还没有这场直播的数据"
-              description="需要先在设置中开启直播数据统计，并在主播库为对应主播订阅直播数据，直播期间保持采集端运行。"
-            />
-          )}
-        </Modal>
+        />
       ) : null}
       {draft ? (
         <Modal
@@ -1780,13 +1679,3 @@ export default function ScheduleView({
     </section>
   );
 }
-
-
-
-
-
-
-
-
-
-

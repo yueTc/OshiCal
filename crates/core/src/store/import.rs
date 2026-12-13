@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 
+/// 导入快照格式保持 1：新增平台字段均为可选，旧快照按 B 站默认值读取。
+/// 实时同步协议另由 `SYNC_SCHEMA_VERSION` 管理。
 pub const SERVER_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +23,8 @@ pub struct ServerSnapshot {
     pub schedule_sources: Vec<ScheduleSource>,
     #[serde(default)]
     pub source_suppressions: Vec<SourceSuppression>,
+    #[serde(default)]
+    pub live_broadcasts: Vec<LiveBroadcast>,
     pub latest_event_seq: i64,
     pub exported_at: DateTime<Utc>,
 }
@@ -77,21 +81,31 @@ fn validate_snapshot(snapshot: &ServerSnapshot) -> AppResult<()> {
         || snapshot.weekly_exceptions.len() > 20_000
         || snapshot.schedule_sources.len() > 20_000
         || snapshot.source_suppressions.len() > 20_000
+        || snapshot.live_broadcasts.len() > 20_000
     {
         return Err(AppError::validation("快照超过导入大小限制"));
     }
     let mut ids = HashSet::new();
     let mut mids = HashSet::new();
+    let mut streamer_platforms = HashMap::new();
     for streamer in &snapshot.subscriptions {
-        validate_mid(&streamer.mid)?;
+        validate_platform_mid(streamer.platform, &streamer.mid)?;
         if !ids.insert(streamer.id) || !mids.insert(&streamer.mid) {
             return Err(AppError::validation("快照含重复订阅 ID 或 MID"));
         }
+        streamer_platforms.insert(streamer.id, streamer.platform);
         if streamer.name.trim().is_empty() || streamer.name.chars().count() > 80 {
             return Err(AppError::validation("快照主播名称无效"));
         }
+        let mut linked_mids = HashSet::new();
         for link in &streamer.linked_accounts {
-            validate_mid(&link.mid)?;
+            validate_platform_mid(link.platform, &link.mid)?;
+            if link.platform != streamer.platform {
+                return Err(AppError::validation("快照关联账号与主播平台不一致"));
+            }
+            if !linked_mids.insert(link.mid.as_str()) {
+                return Err(AppError::validation("快照含重复关联账号 MID"));
+            }
         }
     }
 
@@ -149,6 +163,56 @@ fn validate_snapshot(snapshot: &ServerSnapshot) -> AppResult<()> {
         schedule_owners.insert(schedule.id, schedule.streamer_id);
     }
 
+    let schedules_by_id: HashMap<_, _> = snapshot
+        .schedules
+        .iter()
+        .map(|item| (item.id, item))
+        .collect();
+    let streamers_by_id: HashMap<_, _> = snapshot
+        .subscriptions
+        .iter()
+        .map(|item| (item.id, item))
+        .collect();
+    let mut broadcast_ids = HashSet::new();
+    let mut broadcast_schedules = HashSet::new();
+    for broadcast in &snapshot.live_broadcasts {
+        if !ids.contains(&broadcast.streamer_id)
+            || uuid::Uuid::parse_str(&broadcast.id).is_err()
+            || !broadcast_ids.insert(&broadcast.id)
+            || broadcast.segment_count < 1
+            || broadcast.room_id.is_empty()
+            || !broadcast.room_id.chars().all(|ch| ch.is_ascii_digit())
+        {
+            return Err(AppError::validation("直播场次身份、归属或推流段数无效"));
+        }
+        let started = parse_ts(&broadcast.started_at)?;
+        let seen = parse_ts(&broadcast.last_seen_at)?;
+        if seen < started
+            || parse_opt_ts(broadcast.offline_since.as_deref())?.is_some_and(|time| time < seen)
+            || parse_opt_ts(broadcast.last_segment_started_at.as_deref())?
+                .is_some_and(|time| time > seen)
+        {
+            return Err(AppError::validation("直播场次观测时间无效"));
+        }
+        if let Some(id) = broadcast.schedule_id {
+            let schedule = schedules_by_id.get(&id);
+            let streamer = streamers_by_id.get(&broadcast.streamer_id);
+            let valid_owner = schedule.zip(streamer).is_some_and(|(schedule, streamer)| {
+                schedule.streamer_id == broadcast.streamer_id
+                    || (streamer_platforms.get(&schedule.streamer_id) == Some(&streamer.platform)
+                        && (schedule.room_owner_mid.is_some() || schedule.room_url.is_some())
+                        && super::live_broadcasts::room_matches(
+                            schedule.room_url.as_deref(),
+                            schedule.room_owner_mid.as_deref(),
+                            &streamer.mid,
+                            &broadcast.room_id,
+                        ))
+            });
+            if !valid_owner || !broadcast_schedules.insert(id) || !broadcast.schedule_decided {
+                return Err(AppError::validation("直播卡片归属缺失或重复绑定"));
+            }
+        }
+    }
     let mut exception_ids = HashSet::new();
     let mut exception_keys = HashSet::new();
     for exception in &snapshot.weekly_exceptions {
@@ -184,8 +248,11 @@ fn validate_snapshot(snapshot: &ServerSnapshot) -> AppResult<()> {
         {
             return Err(AppError::validation("快照日程来源 ID 或来源键重复"));
         }
-        if !schedule_ids.contains(&source.schedule_id) {
-            return Err(AppError::validation("快照日程来源引用了不存在的日程"));
+        let owner = schedule_owners
+            .get(&source.schedule_id)
+            .ok_or_else(|| AppError::validation("快照日程来源引用了不存在的日程"))?;
+        if streamer_platforms.get(owner) != Some(&source.platform) {
+            return Err(AppError::validation("快照日程来源与主播平台不一致"));
         }
         if source.source_kind.trim().is_empty()
             || source.source_identity.trim().is_empty()
@@ -210,6 +277,9 @@ fn validate_snapshot(snapshot: &ServerSnapshot) -> AppResult<()> {
         }
         if !ids.contains(&suppression.streamer_id) {
             return Err(AppError::validation("快照来源抑制引用了不存在的订阅"));
+        }
+        if streamer_platforms.get(&suppression.streamer_id) != Some(&suppression.platform) {
+            return Err(AppError::validation("快照来源抑制与主播平台不一致"));
         }
         if suppression.source_post_id.trim().is_empty()
             || suppression.source_fingerprint.trim().is_empty()
@@ -243,8 +313,18 @@ fn new_schedule(remote: &Schedule, local_streamer: i64) -> NewSchedule {
 }
 
 fn streamer_values(value: &Streamer) -> Value {
-    json!({"name":value.name,"roomId":value.room_id,"scheduleEnabled":value.schedule_enabled,
-        "liveNotifyEnabled":value.live_notify_enabled,"liveStatsEnabled":value.live_stats_enabled,"aliases":value.aliases})
+    json!({
+        "platform": value.platform,
+        "name": value.name,
+        "handle": value.handle,
+        "profileUrl": value.profile_url,
+        "uploadsPlaylistId": value.uploads_playlist_id,
+        "roomId": value.room_id,
+        "scheduleEnabled": value.schedule_enabled,
+        "liveNotifyEnabled": value.live_notify_enabled,
+        "liveStatsEnabled": value.live_stats_enabled,
+        "aliases": value.aliases,
+    })
 }
 fn schedule_values(value: &Schedule) -> Value {
     json!({"participants":value.participants,"title":value.title,"startAt":value.start_at,
@@ -299,6 +379,7 @@ fn weekly_exception_values(
 fn schedule_source_values(source: &ScheduleSource, schedule: Option<&Schedule>) -> Value {
     json!({
         "schedule": schedule_reference(schedule),
+        "platform": source.platform,
         "sourceKind": source.source_kind,
         "sourcePostId": source.source_post_id,
         "sourceImageUrl": source.source_image_url,
@@ -312,6 +393,7 @@ fn schedule_source_values(source: &ScheduleSource, schedule: Option<&Schedule>) 
 fn source_suppression_values(suppression: &SourceSuppression, streamer_mid: &str) -> Value {
     json!({
         "streamerMid": streamer_mid,
+        "platform": suppression.platform,
         "sourcePostId": suppression.source_post_id,
         "sourceFingerprint": suppression.source_fingerprint,
         "revision": suppression.revision,
@@ -403,6 +485,7 @@ impl SqliteStore {
                 i64,
                 i64,
                 String,
+                String,
                 Option<String>,
                 Option<String>,
                 Option<String>,
@@ -412,7 +495,7 @@ impl SqliteStore {
                 String,
             ),
         >(
-            "SELECT id, schedule_id, source_kind, source_post_id, source_image_url,
+            "SELECT id, schedule_id, platform, source_kind, source_post_id, source_image_url,
                     source_fingerprint, source_identity, confidence, revision, created_at
              FROM schedule_sources ORDER BY id",
         )
@@ -422,6 +505,7 @@ impl SqliteStore {
         for (
             id,
             schedule_id,
+            platform,
             source_kind,
             source_post_id,
             source_image_url,
@@ -437,6 +521,7 @@ impl SqliteStore {
                 ScheduleSource {
                     id,
                     schedule_id,
+                    platform: parse_platform(&platform)?,
                     source_kind,
                     source_post_id,
                     source_image_url,
@@ -628,6 +713,36 @@ impl SqliteStore {
             }
         }
 
+        let broadcasts = self.list_live_broadcasts().await?;
+        for remote in &snapshot.live_broadcasts {
+            if let Some(local) = broadcasts.iter().find(|local| local.id == remote.id) {
+                let mut local_value = serde_json::to_value(local)?;
+                let mut remote_value = serde_json::to_value(remote)?;
+                // Database-local references are deliberately compared through their content below.
+                local_value.as_object_mut().unwrap().remove("streamerId");
+                remote_value.as_object_mut().unwrap().remove("streamerId");
+                local_value["scheduleId"] = schedule_reference(
+                    local
+                        .schedule_id
+                        .and_then(|id| schedules.iter().find(|s| s.id == id)),
+                );
+                remote_value["scheduleId"] = schedule_reference(
+                    remote
+                        .schedule_id
+                        .and_then(|id| snapshot.schedules.iter().find(|s| s.id == id)),
+                );
+                if local_value != remote_value {
+                    conflicts.push(ImportConflict {
+                        entity: "live_broadcast".into(),
+                        label: format!("直播场次 {}", remote.id),
+                        local_id: local.streamer_id,
+                        remote_id: remote.streamer_id,
+                        local: local_value,
+                        remote: remote_value,
+                    });
+                }
+            }
+        }
         Ok(ImportPreview {
             subscriptions: snapshot.subscriptions.len(),
             schedules: snapshot.schedules.len(),
@@ -843,20 +958,24 @@ async fn migration_state_digest_on(
     .await?;
 
     let mut hasher = Sha256::new();
-    hasher.update(b"oshical-migration-state-v2\x00");
+    hasher.update(b"oshical-migration-state-v3\x00");
     for value in [latest_sync, latest_event] {
         digest_part(&mut hasher, &value.to_le_bytes());
     }
     digest_part(&mut hasher, feed_id.as_bytes());
 
-    let tables: [(&str, &[&str], &str); 11] = [
+    let tables: [(&str, &[&str], &str); 12] = [
         (
             "streamers",
             &[
                 "id",
+                "platform",
                 "mid",
                 "name",
                 "avatar_url",
+                "handle",
+                "profile_url",
+                "uploads_playlist_id",
                 "room_id",
                 "live_url",
                 "schedule_enabled",
@@ -869,8 +988,11 @@ async fn migration_state_digest_on(
                 "live_is_live",
                 "live_title",
                 "live_cover",
+                "live_video_id",
                 "live_started_at",
                 "live_checked_at",
+                "live_schedule_id",
+                "live_schedule_known",
                 "sort_order",
                 "created_at",
                 "updated_at",
@@ -884,9 +1006,12 @@ async fn migration_state_digest_on(
             &[
                 "id",
                 "streamer_id",
+                "platform",
                 "mid",
                 "name",
                 "avatar_url",
+                "handle",
+                "profile_url",
                 "created_at",
                 "revision",
             ],
@@ -962,6 +1087,7 @@ async fn migration_state_digest_on(
             &[
                 "id",
                 "schedule_id",
+                "platform",
                 "source_kind",
                 "source_post_id",
                 "source_image_url",
@@ -978,6 +1104,7 @@ async fn migration_state_digest_on(
             &[
                 "id",
                 "streamer_id",
+                "platform",
                 "source_post_id",
                 "source_fingerprint",
                 "created_at",
@@ -1007,6 +1134,22 @@ async fn migration_state_digest_on(
             "singleton",
         ),
         ("sync_feed_meta", &["key", "value", "updated_at"], "key"),
+        (
+            "live_broadcasts",
+            &[
+                "id",
+                "streamer_id",
+                "room_id",
+                "started_at",
+                "last_segment_started_at",
+                "last_seen_at",
+                "offline_since",
+                "schedule_id",
+                "schedule_decided",
+                "segment_count",
+            ],
+            "id",
+        ),
     ];
     for (table, columns, order_by) in tables {
         hash_migration_table(tx, &mut hasher, table, columns, order_by).await?;
@@ -1062,15 +1205,22 @@ async fn import_snapshot_on(
                 let local_updated_at = parse_ts(&local_updated_at)?;
                 let updated_at = local_updated_at.max(Utc::now()).to_rfc3339();
                 sqlx::query(
-                    "UPDATE streamers SET name=?, avatar_url=?, room_id=?, live_url=?,
-                            schedule_enabled=?, live_notify_enabled=?, live_stats_enabled=?, fans=?,
-                            aliases_json=?, updated_at=?, revision=MAX(revision + 1, ?)
+                    "UPDATE streamers SET platform=?, name=?, avatar_url=?, handle=?,
+                            profile_url=?, uploads_playlist_id=?, room_id=?, live_url=?,
+                            live_video_id=?, schedule_enabled=?, live_notify_enabled=?,
+                            live_stats_enabled=?, fans=?, aliases_json=?, updated_at=?,
+                            revision=MAX(revision + 1, ?)
                          WHERE id=?",
                 )
+                .bind(remote.platform.as_str())
                 .bind(&remote.name)
                 .bind(&remote.avatar_url)
+                .bind(&remote.handle)
+                .bind(&remote.profile_url)
+                .bind(&remote.uploads_playlist_id)
                 .bind(&remote.room_id)
                 .bind(&remote.live_url)
+                .bind(&remote.live_video_id)
                 .bind(remote.schedule_enabled)
                 .bind(remote.live_notify_enabled)
                 .bind(remote.live_stats_enabled)
@@ -1086,16 +1236,22 @@ async fn import_snapshot_on(
         } else {
             sqlx::query(
                 "INSERT INTO streamers
-                        (mid, name, avatar_url, room_id, live_url, schedule_enabled,
-                         live_notify_enabled, live_stats_enabled, fans, aliases_json,
-                         created_at, updated_at, revision)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (platform, mid, name, avatar_url, handle, profile_url,
+                         uploads_playlist_id, room_id, live_url, live_video_id,
+                         schedule_enabled, live_notify_enabled, live_stats_enabled, fans,
+                         aliases_json, created_at, updated_at, revision)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
+            .bind(remote.platform.as_str())
             .bind(&remote.mid)
             .bind(&remote.name)
             .bind(&remote.avatar_url)
+            .bind(&remote.handle)
+            .bind(&remote.profile_url)
+            .bind(&remote.uploads_playlist_id)
             .bind(&remote.room_id)
             .bind(&remote.live_url)
+            .bind(&remote.live_video_id)
             .bind(remote.schedule_enabled)
             .bind(remote.live_notify_enabled)
             .bind(remote.live_stats_enabled)
@@ -1125,11 +1281,15 @@ async fn import_snapshot_on(
                 }
                 sqlx::query(
                     "UPDATE linked_accounts
-                         SET name=?, avatar_url=?, revision=?
+                         SET platform=?, name=?, avatar_url=?, handle=?, profile_url=?,
+                             revision=?
                          WHERE id=?",
                 )
+                .bind(link.platform.as_str())
                 .bind(&link.name)
                 .bind(&link.avatar_url)
+                .bind(&link.handle)
+                .bind(&link.profile_url)
                 .bind(advanced_revision(local_revision, link.revision))
                 .bind(link_id)
                 .execute(&mut **tx)
@@ -1137,13 +1297,17 @@ async fn import_snapshot_on(
             } else {
                 sqlx::query(
                     "INSERT INTO linked_accounts
-                            (streamer_id, mid, name, avatar_url, created_at, revision)
-                         VALUES (?, ?, ?, ?, ?, ?)",
+                            (streamer_id, platform, mid, name, avatar_url, handle,
+                             profile_url, created_at, revision)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(id)
+                .bind(link.platform.as_str())
                 .bind(&link.mid)
                 .bind(&link.name)
                 .bind(&link.avatar_url)
+                .bind(&link.handle)
+                .bind(&link.profile_url)
                 .bind(link.created_at.to_rfc3339())
                 .bind(link.revision.max(1))
                 .execute(&mut **tx)
@@ -1381,11 +1545,12 @@ async fn import_snapshot_on(
         let id = if let Some((id, local_revision)) = existing {
             if strategy == "server" {
                 sqlx::query(
-                    "UPDATE schedule_sources SET source_kind = ?, source_post_id = ?,
+                    "UPDATE schedule_sources SET platform = ?, source_kind = ?, source_post_id = ?,
                             source_image_url = ?, source_fingerprint = ?, confidence = ?,
                             revision = ?
                          WHERE id = ?",
                 )
+                .bind(remote.platform.as_str())
                 .bind(&remote.source_kind)
                 .bind(&remote.source_post_id)
                 .bind(&remote.source_image_url)
@@ -1400,11 +1565,12 @@ async fn import_snapshot_on(
         } else {
             sqlx::query(
                 "INSERT INTO schedule_sources
-                        (schedule_id, source_kind, source_post_id, source_image_url,
+                        (schedule_id, platform, source_kind, source_post_id, source_image_url,
                          source_fingerprint, source_identity, confidence, created_at, revision)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(local_schedule_id)
+            .bind(remote.platform.as_str())
             .bind(&remote.source_kind)
             .bind(&remote.source_post_id)
             .bind(&remote.source_image_url)
@@ -1433,20 +1599,25 @@ async fn import_snapshot_on(
         .await?;
         let id = if let Some((id, local_revision)) = existing {
             if strategy == "server" {
-                sqlx::query("UPDATE source_suppressions SET revision = ? WHERE id = ?")
-                    .bind(advanced_revision(local_revision, remote.revision))
-                    .bind(id)
-                    .execute(&mut **tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE source_suppressions SET platform = ?, revision = ? WHERE id = ?",
+                )
+                .bind(remote.platform.as_str())
+                .bind(advanced_revision(local_revision, remote.revision))
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
             }
             id
         } else {
             sqlx::query(
                 "INSERT INTO source_suppressions
-                        (streamer_id, source_post_id, source_fingerprint, created_at, revision)
-                     VALUES (?, ?, ?, ?, ?)",
+                        (streamer_id, platform, source_post_id, source_fingerprint,
+                         created_at, revision)
+                     VALUES (?, ?, ?, ?, ?, ?)",
             )
             .bind(local_streamer_id)
+            .bind(remote.platform.as_str())
             .bind(&remote.source_post_id)
             .bind(&remote.source_fingerprint)
             .bind(remote.created_at.to_rfc3339())
@@ -1505,6 +1676,41 @@ async fn import_snapshot_on(
         save_mapping(tx, server_key, "weekly_exception", remote.id, id, None).await?;
     }
 
+    for remote in &snapshot.live_broadcasts {
+        let owner = mapped_local_id(&ids, remote.streamer_id)?;
+        let schedule = remote
+            .schedule_id
+            .map(|id| mapped_local_id(&schedule_ids, id))
+            .transpose()?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM live_broadcasts WHERE id=?)")
+                .bind(&remote.id)
+                .fetch_one(&mut **tx)
+                .await?;
+        if exists && strategy != "server" {
+            continue;
+        }
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM live_broadcasts WHERE schedule_id=? AND id<>?)",
+        )
+        .bind(schedule)
+        .bind(&remote.id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if occupied {
+            report.skipped += 1;
+            continue;
+        }
+        sqlx::query("INSERT INTO live_broadcasts (id,streamer_id,room_id,started_at,last_segment_started_at,
+            last_seen_at,offline_since,schedule_id,schedule_decided,segment_count) VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET streamer_id=excluded.streamer_id,room_id=excluded.room_id,
+            started_at=excluded.started_at,last_segment_started_at=excluded.last_segment_started_at,
+            last_seen_at=excluded.last_seen_at,offline_since=excluded.offline_since,
+            schedule_id=excluded.schedule_id,schedule_decided=excluded.schedule_decided,segment_count=excluded.segment_count")
+            .bind(&remote.id).bind(owner).bind(&remote.room_id).bind(&remote.started_at)
+            .bind(&remote.last_segment_started_at).bind(&remote.last_seen_at).bind(&remote.offline_since)
+            .bind(schedule).bind(remote.schedule_decided).bind(remote.segment_count).execute(&mut **tx).await?;
+    }
     Ok(report)
 }
 
@@ -1550,7 +1756,11 @@ mod tests {
 
     async fn seed(store: &SqliteStore, mid: &str, name: &str) -> Streamer {
         store
-            .add_streamer_subscription(&AddSubscription {
+            .add_subscription(&AddSubscription {
+                platform: Platform::Bilibili,
+                handle: None,
+                profile_url: None,
+                uploads_playlist_id: None,
                 mid: mid.into(),
                 name: Some(name.into()),
                 avatar_url: None,
@@ -1598,6 +1808,7 @@ mod tests {
             weekly_exceptions: bootstrap.weekly_exceptions,
             schedule_sources: bootstrap.schedule_sources,
             source_suppressions: bootstrap.source_suppressions,
+            live_broadcasts: store.list_live_broadcasts().await.unwrap(),
             latest_event_seq: bootstrap.snapshot_revision,
             exported_at: Utc::now(),
         }
@@ -1619,6 +1830,7 @@ mod tests {
                 weekly_exceptions: Vec::new(),
                 schedule_sources: Vec::new(),
                 source_suppressions: Vec::new(),
+                live_broadcasts: Vec::new(),
                 latest_event_seq: 0,
                 exported_at: Utc::now(),
             };
@@ -1695,6 +1907,7 @@ mod tests {
             weekly_exceptions: Vec::new(),
             schedule_sources: Vec::new(),
             source_suppressions: Vec::new(),
+            live_broadcasts: Vec::new(),
             latest_event_seq: 0,
             exported_at: Utc::now(),
         };
@@ -1733,6 +1946,7 @@ mod tests {
             weekly_exceptions: Vec::new(),
             schedule_sources: Vec::new(),
             source_suppressions: Vec::new(),
+            live_broadcasts: Vec::new(),
             latest_event_seq: 0,
             exported_at: Utc::now(),
         };
@@ -1759,6 +1973,7 @@ mod tests {
             weekly_exceptions: Vec::new(),
             schedule_sources: Vec::new(),
             source_suppressions: Vec::new(),
+            live_broadcasts: Vec::new(),
             latest_event_seq: 0,
             exported_at: Utc::now(),
         };

@@ -7,7 +7,9 @@ use axum::Router;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
-use oshical_core::{AddSubscription, AppService, RefreshReport, RuntimeSecrets, SqliteStore};
+use oshical_core::{
+    AddSubscription, AppService, Platform, RefreshReport, RuntimeSecrets, SqliteStore,
+};
 use oshical_server::{build_router, AppState, RefreshJobManager, SecretVault, ServerUpdateManager};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -25,35 +27,17 @@ async fn state() -> AppState {
 fn state_with_store(store: SqliteStore) -> AppState {
     let service = AppService::new(store, RuntimeSecrets::default()).expect("service");
     let (hub, _) = broadcast::channel(64);
-    let secret_vault = SecretVault::from_material("test-master-key");
     AppState {
         service: Arc::new(service),
         api_token: Some(Arc::new("test-token".to_owned())),
-        secret_vault: secret_vault.clone(),
+        secret_vault: SecretVault::from_material("test-master-key"),
         hub,
         jobs: RefreshJobManager::new(),
         updates: ServerUpdateManager::new(
             std::env::temp_dir().join(format!("oshical-sync-update-{}", uuid::Uuid::new_v4())),
         )
         .expect("updates"),
-        web: web_runtime(&secret_vault),
     }
-}
-
-/// 同步接口的回归测试走旧 `/api/*`，测试里显式打开 legacy 开关。
-fn web_runtime(secret_vault: &SecretVault) -> Arc<oshical_server::WebRuntime> {
-    let mut config = oshical_server::WebConfig::from_env(true);
-    config.legacy_api_enabled = true;
-    let audit = oshical_core::web::AuditKey::new(
-        "test",
-        secret_vault
-            .derive_material(b"oshical:audit-hmac:v1")
-            .to_vec(),
-    );
-    let pepper = secret_vault
-        .derive_material(b"oshical:auth-pepper:v1")
-        .to_vec();
-    Arc::new(oshical_server::WebRuntime::build(config, audit, pepper))
 }
 
 async fn call_json(
@@ -98,7 +82,11 @@ async fn add_streamer(state: &AppState, mid: &str) -> i64 {
     state
         .service
         .store()
-        .add_streamer_subscription(&AddSubscription {
+        .add_subscription(&AddSubscription {
+            platform: Platform::Bilibili,
+            handle: None,
+            profile_url: None,
+            uploads_playlist_id: None,
             mid: mid.to_owned(),
             name: Some(format!("主播{mid}")),
             avatar_url: None,
@@ -226,11 +214,16 @@ async fn bootstrap_and_changes_expose_sync_feed() {
 
     let (status, bootstrap) = call_json(&app, Method::GET, "/api/sync/bootstrap", None, true).await;
     assert_eq!(status, StatusCode::OK, "{bootstrap}");
-    assert_eq!(bootstrap["data"]["schemaVersion"], 2);
+    assert_eq!(bootstrap["data"]["schemaVersion"], 3);
     assert!(bootstrap["data"]["snapshotRevision"].is_i64());
-    assert!(bootstrap["data"]["subscriptions"]
+    let subscriptions = bootstrap["data"]["subscriptions"]
         .as_array()
-        .is_some_and(|items| !items.is_empty()));
+        .expect("subscriptions");
+    assert!(!subscriptions.is_empty());
+    assert_eq!(subscriptions[0]["platform"], "bilibili");
+    assert!(subscriptions[0].get("handle").is_some());
+    assert!(subscriptions[0].get("profileUrl").is_some());
+    assert!(subscriptions[0].get("uploadsPlaylistId").is_some());
     assert!(bootstrap["data"]["weeklyExceptions"].is_array());
     assert!(bootstrap["data"]["scheduleSources"].is_array());
 
@@ -243,11 +236,20 @@ async fn bootstrap_and_changes_expose_sync_feed() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{changes}");
-    assert_eq!(changes["data"]["schemaVersion"], 2);
+    assert_eq!(changes["data"]["schemaVersion"], 3);
     assert!(changes["data"]["latestSeq"].as_i64().unwrap_or(0) > 0);
-    assert!(changes["data"]["changes"]
-        .as_array()
-        .is_some_and(|items| !items.is_empty()));
+    let changes = changes["data"]["changes"].as_array().expect("changes");
+    assert!(!changes.is_empty());
+    let subscription_change = changes
+        .iter()
+        .find(|change| change["entityType"] == "subscription")
+        .expect("subscription change");
+    assert_eq!(subscription_change["payload"]["platform"], "bilibili");
+    assert!(subscription_change["payload"].get("handle").is_some());
+    assert!(subscription_change["payload"].get("profileUrl").is_some());
+    assert!(subscription_change["payload"]
+        .get("uploadsPlaylistId")
+        .is_some());
 }
 
 #[tokio::test]
@@ -522,8 +524,16 @@ async fn refresh_job_progress_is_broadcast_on_creation() {
 async fn refresh_endpoints_reuse_active_jobs() {
     let state = state().await;
     let streamer_id = add_streamer(&state, "880099").await;
-    let all_job = state.jobs.create_all();
-    let streamer_job = state.jobs.create_streamer(streamer_id, "主播880099");
+    let all_key = state.service.refresh_request_key(None).await.unwrap();
+    let single_key = state
+        .service
+        .refresh_request_key(Some(streamer_id))
+        .await
+        .unwrap();
+    let all_job = state.jobs.create_all_with_key(all_key);
+    let streamer_job = state
+        .jobs
+        .create_streamer_with_key(streamer_id, "主播880099", single_key);
     let app = build_router(state);
 
     let (status, accepted) = call_json(&app, Method::POST, "/api/jobs/refresh", None, true).await;
@@ -542,6 +552,20 @@ async fn refresh_endpoints_reuse_active_jobs() {
     assert_eq!(status, StatusCode::OK, "{accepted}");
     assert_eq!(accepted["data"]["jobId"], streamer_job.job.job_id);
     assert_eq!(accepted["data"]["deduplicated"], true);
+}
+
+#[tokio::test]
+async fn refresh_endpoint_does_not_reuse_a_job_after_subscription_snapshot_changes() {
+    let state = state().await;
+    add_streamer(&state, "880101").await;
+    let key = state.service.refresh_request_key(None).await.unwrap();
+    let original = state.jobs.create_all_with_key(key);
+    add_streamer(&state, "880102").await;
+    let app = build_router(state);
+    let (status, accepted) = call_json(&app, Method::POST, "/api/jobs/refresh", None, true).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(accepted["data"]["deduplicated"], false);
+    assert_ne!(accepted["data"]["jobId"], original.job.job_id);
 }
 
 #[tokio::test]
@@ -867,6 +891,7 @@ async fn llm_secret_round_trip_is_encrypted_and_never_enters_sync_payload() {
     assert_eq!(loaded["data"]["revision"], 1);
     assert!(loaded["data"].get("apiKey").is_none());
 
+    // 密钥存在单密钥槽位里，落库前已加密。
     let raw = store
         .get_client_sync_state("server:secret:llm_api_key:v1")
         .await
@@ -886,4 +911,67 @@ async fn llm_secret_round_trip_is_encrypted_and_never_enters_sync_payload() {
         .unwrap()
         .to_string()
         .contains("sk-fixture-super-secret"));
+}
+
+#[tokio::test]
+async fn online_samples_api_is_authenticated_paged_and_not_embedded_in_sync() {
+    let state = state().await;
+    let streamer = add_streamer(&state, "999123").await;
+    let now = Utc::now();
+    let store = state.service.store();
+    let session = store
+        .ensure_live_session(streamer, "999123", "测试", "直播", None, now, now)
+        .await
+        .unwrap();
+    let seq = store.latest_sync_seq().await.unwrap();
+    for (seconds, count) in [(0, Some(123)), (30, Some(50)), (60, None)] {
+        let at = now + ChronoDuration::seconds(seconds);
+        store
+            .record_live_online_sample(session.id, at, count.map(|v| (at, v)), "active")
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.latest_sync_seq().await.unwrap(), seq);
+    let app = build_router(state);
+    let url = format!("/api/live-sessions/{}/online-samples?limit=2", session.id);
+    let (status, _) = call_json(&app, Method::GET, &url, None, false).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, page) = call_json(&app, Method::GET, &url, None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    let page = &page["data"];
+    assert_eq!(page["metric"], "bilibili_high_energy_users");
+    assert_eq!(page["samples"].as_array().unwrap().len(), 2);
+    assert_eq!(page["samples"][0]["highEnergyCount"], 123);
+    assert_eq!(page["samples"][1]["highEnergyCount"], 50);
+    assert_eq!(page["hasMore"], true);
+    let url = format!(
+        "/api/live-sessions/{}/online-samples?afterId={}&limit=2",
+        session.id,
+        page["nextAfterId"].as_i64().unwrap()
+    );
+    let (status, tail) = call_json(&app, Method::GET, &url, None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(tail["data"]["samples"][0]["highEnergyCount"].is_null());
+    assert_eq!(tail["data"]["hasMore"], false);
+    let (status, _) = call_json(
+        &app,
+        Method::GET,
+        "/api/live-sessions/999999/online-samples",
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/live-sessions/{}/online-samples?limit=1001",
+            session.id
+        ),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

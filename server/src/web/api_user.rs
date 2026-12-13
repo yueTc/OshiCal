@@ -573,7 +573,7 @@ pub async fn add_subscription(
     }
     // 回执由本文件统一写（与 store 的 `mutation` 参数二选一，避免双重写入撞唯一键）。
     let (view, _created) = store
-        .add_subscription(
+        .add_user_subscription(
             ctx.user.id,
             input.streamer_id,
             &ctx.actor(),
@@ -615,7 +615,7 @@ pub async fn update_subscription(
         revision: input.revision,
     };
     let view = store
-        .update_subscription(
+        .update_user_subscription(
             ctx.user.id,
             streamer_id,
             &patch,
@@ -1466,7 +1466,7 @@ async fn run_sync_mutation(
         ("subscription", "upsert" | "create" | "add") => {
             let streamer_id = payload_i64(&mutation.payload, "streamerId")?;
             let (view, _created) = store
-                .add_subscription(ctx.user.id, streamer_id, &actor, audit, None)
+                .add_user_subscription(ctx.user.id, streamer_id, &actor, audit, None)
                 .await?;
             serde_json::to_value(&view).map_err(|_| WebError::internal("订阅结果序列化失败"))
         }
@@ -1481,7 +1481,7 @@ async fn run_sync_mutation(
                 revision: body.revision.or(mutation.base_revision),
             };
             let view = store
-                .update_subscription(ctx.user.id, streamer_id, &patch, &actor, audit)
+                .update_user_subscription(ctx.user.id, streamer_id, &patch, &actor, audit)
                 .await?;
             serde_json::to_value(&view).map_err(|_| WebError::internal("订阅结果序列化失败"))
         }

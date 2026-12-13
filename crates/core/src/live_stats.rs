@@ -24,6 +24,8 @@ use tokio_tungstenite::{
 
 use crate::bilibili::BilibiliClient;
 use crate::error::{AppError, AppResult};
+#[cfg(test)]
+use crate::models::Platform;
 use crate::models::{LiveSession, LiveSessionStats};
 use crate::store::{GuardRevenueDetails, LiveRevenueEvent, SqliteStore};
 
@@ -148,6 +150,8 @@ impl BoundedSet {
 struct CollectorStats {
     offline: bool,
     peak_high_energy: i64,
+    // Latest fresh public observation since the last checkpoint; never restored from peak.
+    online_observation: Option<(DateTime<Utc>, Instant, i64)>,
     danmaku_count: i64,
     gift_count: i64,
     super_chat_count: i64,
@@ -176,6 +180,7 @@ impl Default for CollectorStats {
         Self {
             offline: false,
             peak_high_energy: 0,
+            online_observation: None,
             danmaku_count: 0,
             gift_count: 0,
             super_chat_count: 0,
@@ -222,6 +227,17 @@ impl CollectorStats {
             has_connected_once: resumed,
             ..Self::default()
         }
+    }
+
+    fn take_online_observation(
+        &mut self,
+        sampled_at: DateTime<Utc>,
+    ) -> Option<(DateTime<Utc>, i64)> {
+        let (observed_at, received, count) = self.online_observation.take()?;
+        (self.connection_established
+            && received.elapsed() <= LIVE_SOCKET_IDLE_TIMEOUT
+            && observed_at <= sampled_at)
+            .then_some((observed_at, count))
     }
 
     fn record_revenue(&mut self, event: LiveRevenueEvent) {
@@ -348,12 +364,24 @@ impl RoomStats {
         Ok(())
     }
 
+    async fn save_online_checkpoint(
+        &mut self,
+        store: &SqliteStore,
+        at: DateTime<Utc>,
+        state: &str,
+    ) {
+        if let Some(session_id) = self.session_id {
+            save_online_checkpoint(store, session_id, &mut self.stats, at, state).await;
+        }
+    }
+
     async fn finish(&mut self, store: &SqliteStore, at: DateTime<Utc>) -> AppResult<()> {
         let quality = if self.stats.reconnect_count == 0 {
             "complete"
         } else {
             "partial"
         };
+        self.save_online_checkpoint(store, at, "finished").await;
         self.persist(store, quality, "finished", Some(at)).await
     }
 
@@ -476,6 +504,23 @@ impl LiveStatsManager {
     }
 }
 
+async fn save_online_checkpoint(
+    store: &SqliteStore,
+    session_id: i64,
+    stats: &mut CollectorStats,
+    sampled_at: DateTime<Utc>,
+    state: &str,
+) {
+    let observation = stats.take_online_observation(sampled_at);
+    if let Err(error) = store
+        .record_live_online_sample(session_id, sampled_at, observation, state)
+        .await
+    {
+        stats.data_degraded = true;
+        tracing::warn!(%error, session_id, "保存直播人数采样失败");
+    }
+}
+
 async fn run_collector(
     store: SqliteStore,
     bili: Arc<BilibiliClient>,
@@ -485,6 +530,9 @@ async fn run_collector(
     token: CollectorToken,
 ) {
     let mut retry_delay = RECONNECT_DELAY;
+    let mut room_hash = DefaultHasher::new();
+    room_id.hash(&mut room_hash);
+    let reconnect_jitter = Duration::from_millis(room_hash.finish() % 1000);
     let ended_at = loop {
         if !token.is_current() {
             return;
@@ -508,6 +556,10 @@ async fn run_collector(
                         delay
                     };
                     stats.connection_established = false;
+                    stats.online_observation = None;
+                    state
+                        .save_online_checkpoint(&store, Utc::now(), "reconnecting")
+                        .await;
                     if let Err(store_error) =
                         state.persist(&store, "partial", "reconnecting", None).await
                     {
@@ -515,8 +567,7 @@ async fn run_collector(
                     }
                     delay
                 };
-                let current_delay =
-                    current_delay + Duration::from_millis(rand::random_range(0..1000));
+                let current_delay = current_delay + reconnect_jitter;
                 tracing::warn!(
                     %error,
                     %room_id,
@@ -616,7 +667,11 @@ async fn collect_once(
         };
         let (mut writer, mut reader) = socket.split();
         let mut authenticated = false;
-        state.lock().await.stats.connection_established = false;
+        {
+            let mut state = state.lock().await;
+            state.stats.connection_established = false;
+            state.stats.online_observation = None;
+        }
         let mut last_received = Instant::now();
         if bili.cookie_revision() != cookie_revision {
             return CollectResult::Disconnected("B 站登录状态变化，重新认证直播连接".to_owned());
@@ -653,8 +708,9 @@ async fn collect_once(
         let auth_timeout = tokio::time::sleep(LIVE_AUTH_TIMEOUT);
         tokio::pin!(auth_timeout);
         heartbeat.tick().await;
+        checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         checkpoint.tick().await;
-        let mut last_checkpoint = Instant::now();
+        let mut last_revenue_flush = Instant::now();
 
         loop {
             tokio::select! {
@@ -696,17 +752,14 @@ async fn collect_once(
                     if last_received.elapsed() >= LIVE_SOCKET_IDLE_TIMEOUT {
                         { last_error = Some("弹幕服务器长时间无响应".to_owned()); continue 'endpoints; }
                     }
-                    if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
-                        last_checkpoint = Instant::now();
-                        if !collector_token.is_current() {
-                            return CollectResult::Disconnected("直播采集任务已过期".to_owned());
-                        }
-                        if let Err(error) = state.lock().await
-                            .persist(store, "collecting", "active", None)
-                            .await
-                        {
-                            tracing::warn!(%error, %room_id, "保存直播统计检查点失败");
-                        }
+                    if !collector_token.is_current() {
+                        return CollectResult::Disconnected("直播采集任务已过期".to_owned());
+                    }
+                    let mut state = state.lock().await;
+                    state.save_online_checkpoint(store, Utc::now(), "active").await;
+                    last_revenue_flush = Instant::now();
+                    if let Err(error) = state.persist(store, "collecting", "active", None).await {
+                        tracing::warn!(%error, %room_id, "保存直播统计检查点失败");
                     }
                 }
                 message = reader.next() => {
@@ -762,7 +815,7 @@ async fn collect_once(
                     }
                 }
             }
-            if last_checkpoint.elapsed() >= REVENUE_FLUSH_MIN_INTERVAL {
+            if last_revenue_flush.elapsed() >= REVENUE_FLUSH_MIN_INTERVAL {
                 let mut state = state.lock().await;
                 if state.stats.pending_revenue_events.len() < REVENUE_FLUSH_THRESHOLD {
                     continue;
@@ -770,7 +823,7 @@ async fn collect_once(
                 if !collector_token.is_current() {
                     return CollectResult::Disconnected("直播采集任务已过期".to_owned());
                 }
-                last_checkpoint = Instant::now();
+                last_revenue_flush = Instant::now();
                 if let Err(error) = state.persist(store, "collecting", "active", None).await {
                     tracing::warn!(%error, %room_id, "保存直播营收明细批次失败");
                 }
@@ -1122,16 +1175,17 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                 Some(value) if value >= 0 => value,
                 Some(_) => {
                     stats.data_degraded = true;
-                    0
+                    return;
                 }
                 None => {
                     if raw.is_some() {
                         stats.data_degraded = true;
                     }
-                    0
+                    return;
                 }
             };
             stats.peak_high_energy = stats.peak_high_energy.max(current);
+            stats.online_observation = Some((Utc::now(), Instant::now(), current));
         }
         "DANMU_MSG" => {
             stats.danmaku_count = stats.danmaku_count.saturating_add(1);
@@ -1401,6 +1455,7 @@ fn audit_integer(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| value.as_str()?.parse().ok())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn event_time(timestamp: Option<i64>) -> Option<DateTime<Utc>> {
     let timestamp = timestamp.filter(|&value| value >= 1_000_000_000)?;
     if timestamp >= 1_000_000_000_000 {
@@ -1874,6 +1929,133 @@ mod tests {
     }
 
     #[test]
+    fn online_samples_use_current_count_not_peak_and_never_repeat_stale_values() {
+        let mut stats = CollectorStats {
+            connection_established: true,
+            ..Default::default()
+        };
+        for count in [100, 70, 0] {
+            parse_live_message(
+                &mut stats,
+                &serde_json::json!({
+                    "cmd": "ONLINE_RANK_COUNT", "data": {"online_count": count}
+                }),
+            );
+            assert_eq!(
+                stats.take_online_observation(Utc::now()).map(|(_, n)| n),
+                Some(count)
+            );
+            assert!(stats.take_online_observation(Utc::now()).is_none());
+        }
+        assert_eq!(stats.peak_high_energy, 100);
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({
+                "cmd": "ONLINE_RANK_COUNT", "data": {"count": 44}
+            }),
+        );
+        stats.connection_established = false;
+        assert!(stats.take_online_observation(Utc::now()).is_none());
+        stats.connection_established = true;
+        assert!(stats.take_online_observation(Utc::now()).is_none());
+        stats.online_observation = Some((Utc::now(), Instant::now() - Duration::from_secs(96), 8));
+        assert!(stats.take_online_observation(Utc::now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn online_checkpoint_persists_latest_window_then_final_point_and_gap() {
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_subscription(&AddSubscription {
+                platform: Platform::Bilibili,
+                handle: None,
+                profile_url: None,
+                uploads_playlist_id: None,
+                mid: "345".to_owned(),
+                name: Some("测试".to_owned()),
+                avatar_url: None,
+                room_id: Some("678".to_owned()),
+                aliases: None,
+                schedule_enabled: true,
+                live_notify_enabled: true,
+                live_stats_enabled: true,
+            })
+            .await
+            .unwrap();
+        let start = Utc::now() - chrono::Duration::minutes(1);
+        let session = store
+            .ensure_live_session(streamer.id, "678", "测试", "直播", None, start, start)
+            .await
+            .unwrap();
+        let mut stats = CollectorStats {
+            connection_established: true,
+            has_connected_once: true,
+            ..Default::default()
+        };
+        for count in [100, 70] {
+            parse_live_message(
+                &mut stats,
+                &serde_json::json!({
+                    "cmd": "ONLINE_RANK_COUNT", "data": {"online_count": count}
+                }),
+            );
+        }
+        let at = Utc::now();
+        save_online_checkpoint(&store, session.id, &mut stats, at, "active").await;
+        let final_at = at + chrono::Duration::seconds(30);
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({"cmd":"ONLINE_RANK_COUNT", "data":{"online_count":0}}),
+        );
+        save_online_checkpoint(&store, session.id, &mut stats, final_at, "finished").await;
+        store
+            .finish_live_session(
+                session.id,
+                final_at,
+                &stats.snapshot("complete", "finished"),
+            )
+            .await
+            .unwrap();
+        let page = store
+            .list_live_online_samples(session.id, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.samples.len(), 2);
+        assert_eq!(page.samples[0].high_energy_count, Some(70));
+        assert_eq!(page.samples[1].high_energy_count, Some(0));
+        assert_eq!(page.samples[1].collector_state, "finished");
+        assert_eq!(
+            store
+                .get_live_session(session.id)
+                .await
+                .unwrap()
+                .peak_high_energy,
+            100
+        );
+        // No synthetic samples are created for times between checkpoints.
+        assert!(stats.take_online_observation(final_at).is_none());
+    }
+
+    #[test]
+    fn invalid_online_messages_are_missing_not_zero() {
+        for data in [
+            serde_json::json!({}),
+            serde_json::json!({"online_count": -1}),
+            serde_json::json!({"online_count": "bad"}),
+        ] {
+            let mut stats = CollectorStats {
+                connection_established: true,
+                ..Default::default()
+            };
+            parse_live_message(
+                &mut stats,
+                &serde_json::json!({"cmd": "ONLINE_RANK_COUNT", "data": data}),
+            );
+            assert!(stats.take_online_observation(Utc::now()).is_none());
+        }
+    }
+
+    #[test]
     fn tracks_peak_high_energy_from_online_rank_count() {
         let mut stats = CollectorStats::default();
         parse_live_message(
@@ -2259,7 +2441,11 @@ mod tests {
     async fn revenue_details_commit_and_retry_with_session_totals() {
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
-            .add_streamer_subscription(&AddSubscription {
+            .add_subscription(&AddSubscription {
+                platform: Platform::Bilibili,
+                handle: None,
+                profile_url: None,
+                uploads_playlist_id: None,
                 mid: "42".to_owned(),
                 name: Some("test".to_owned()),
                 avatar_url: None,
@@ -2359,7 +2545,11 @@ mod tests {
 
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
-            .add_streamer_subscription(&AddSubscription {
+            .add_subscription(&AddSubscription {
+                platform: crate::models::Platform::Bilibili,
+                handle: None,
+                profile_url: None,
+                uploads_playlist_id: None,
                 mid: "42".to_owned(),
                 name: Some("test".to_owned()),
                 avatar_url: None,
@@ -2432,7 +2622,7 @@ mod tests {
         );
 
         let resumes_at = midnight + chrono::Duration::minutes(20);
-        let next = store
+        let resumed = store
             .ensure_live_session(
                 streamer.id,
                 "123",
@@ -2444,6 +2634,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(resumed.id, session.id);
         sqlx::query(
             "CREATE TRIGGER reject_offline_revenue BEFORE INSERT ON offline_revenue_events
                      BEGIN SELECT RAISE(ABORT, 'offline receipts rejected'); END",
@@ -2451,14 +2642,39 @@ mod tests {
         .execute(store.pool())
         .await
         .unwrap();
-        assert!(room.switch(&store, Some(&next), resumes_at).await.is_err());
+        assert!(room
+            .switch(&store, Some(&resumed), resumes_at)
+            .await
+            .is_err());
         assert!(room.session_id.is_none());
         assert_eq!(room.stats.pending_revenue_events.len(), 1);
         sqlx::query("DROP TRIGGER reject_offline_revenue")
             .execute(store.pool())
             .await
             .unwrap();
-        room.switch(&store, Some(&next), resumes_at).await.unwrap();
+        room.switch(&store, Some(&resumed), resumes_at)
+            .await
+            .unwrap();
+        parse_live_message(&mut room.stats, &offline_gift);
+        assert_eq!(room.stats.revenue_cents, 100);
+        assert!(room.stats.pending_revenue_events.is_empty());
+        room.switch(&store, None, resumes_at).await.unwrap();
+
+        let next_start = resumes_at + chrono::Duration::hours(1);
+        let next = store
+            .ensure_live_session(
+                streamer.id,
+                "123",
+                "test",
+                "new",
+                None,
+                next_start,
+                next_start,
+            )
+            .await
+            .unwrap();
+        assert_ne!(next.id, session.id);
+        room.switch(&store, Some(&next), next_start).await.unwrap();
         parse_live_message(&mut room.stats, &offline_gift);
         assert_eq!(room.stats.revenue_cents, 0);
         assert!(room.stats.connection_established);
@@ -2504,7 +2720,11 @@ mod tests {
 
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
-            .add_streamer_subscription(&AddSubscription {
+            .add_subscription(&AddSubscription {
+                platform: Platform::Bilibili,
+                handle: None,
+                profile_url: None,
+                uploads_playlist_id: None,
                 mid: "42".to_owned(),
                 name: Some("test".to_owned()),
                 avatar_url: None,
@@ -2640,7 +2860,11 @@ mod tests {
     async fn only_a_resumed_session_starts_out_degraded() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_streamer_subscription(&AddSubscription {
+            .add_subscription(&AddSubscription {
+                platform: Platform::Bilibili,
+                handle: None,
+                profile_url: None,
+                uploads_playlist_id: None,
                 mid: "672328094".to_owned(),
                 name: Some("直播完整度测试".to_owned()),
                 avatar_url: None,
@@ -2700,7 +2924,8 @@ mod tests {
             resumed.updated_at > resumed.created_at,
             "续开的场次应当已经被写过"
         );
-        let resumed_stats = CollectorStats::from_session(&resumed, true);
+        let mut resumed_stats = CollectorStats::from_session(&resumed, true);
+        assert!(resumed_stats.take_online_observation(Utc::now()).is_none());
         assert_eq!(
             resumed_stats.snapshot("complete", "finished").data_quality,
             "partial",
@@ -2715,7 +2940,11 @@ mod tests {
             std::env::var("OSHICAL_LIVE_SMOKE_ROOM").unwrap_or_else(|_| "22637261".to_owned());
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_streamer_subscription(&AddSubscription {
+            .add_subscription(&AddSubscription {
+                platform: Platform::Bilibili,
+                handle: None,
+                profile_url: None,
+                uploads_playlist_id: None,
                 mid: "672342685".to_owned(),
                 name: Some("直播统计冒烟测试".to_owned()),
                 avatar_url: None,

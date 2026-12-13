@@ -43,6 +43,8 @@ export interface AppearanceSettings {
   /** 0 接近实色，90 最通透；只影响支持透明合成的材质。 */
   transparency: number;
   custom: CustomAppearance;
+  showScheduleSourceBadge: boolean;
+  showScheduleRoomOwnerBadge: boolean;
 }
 
 export interface AppearancePreset {
@@ -259,25 +261,6 @@ export const APPEARANCE_PRESETS: AppearancePreset[] = [
 
 export const MAX_MATERIAL_TRANSPARENCY = 90;
 
-export const DEFAULT_APPEARANCE: AppearanceSettings = {
-  preset: "sakura",
-  style: "soft",
-  transparency: 30,
-  custom: {
-    primary: "#e94f88",
-    background: "#fff8fb",
-  },
-};
-
-const PRESET_IDS = new Set<AppearancePresetId>([
-  ...APPEARANCE_PRESETS.map((preset) => preset.id),
-  "custom",
-]);
-
-const STYLE_IDS = new Set<AppearanceStyleId>(
-  APPEARANCE_STYLES.map((style) => style.id),
-);
-
 const MATERIAL_STYLE_WEIGHTS: Record<AppearanceStyleId, {
   card: number;
   sidebar: number;
@@ -293,6 +276,27 @@ const MATERIAL_STYLE_WEIGHTS: Record<AppearanceStyleId, {
   neon: { card: 0.82, sidebar: 0.74, control: 0.68, page: 0.9, chrome: 0.8 },
   focus: { card: 1, sidebar: 1, control: 1, page: 1, chrome: 1 },
 };
+
+export const DEFAULT_APPEARANCE: AppearanceSettings = {
+  preset: "sakura",
+  style: "soft",
+  transparency: 30,
+  showScheduleSourceBadge: true,
+  showScheduleRoomOwnerBadge: true,
+  custom: {
+    primary: "#e94f88",
+    background: "#fff8fb",
+  },
+};
+
+const PRESET_IDS = new Set<AppearancePresetId>([
+  ...APPEARANCE_PRESETS.map((preset) => preset.id),
+  "custom",
+]);
+
+const STYLE_IDS = new Set<AppearanceStyleId>(
+  APPEARANCE_STYLES.map((style) => style.id),
+);
 
 function normalizeTransparency(value: unknown): number {
   const numeric = typeof value === "number" ? value : Number(value);
@@ -378,6 +382,29 @@ function bestForeground(backgrounds: string[]): "#000000" | "#ffffff" {
   return blackScore >= whiteScore ? "#000000" : "#ffffff";
 }
 
+/** Ink used inside the brand mark plate; must match the shipped app icon. */
+const BRAND_MARK_INK = "#fff8fb";
+
+/**
+ * The brand mark never uses `--on-primary`: that token flips between black and
+ * white at a luminance threshold, which made the logo artwork switch colour
+ * whenever the palette changed. Instead the plate is darkened until the fixed
+ * light ink stays readable (3:1, the threshold for non-text graphics).
+ */
+function brandMarkPlate(color: string, minimum = 3): string {
+  const normalized = normalizeHex(color, "#241820");
+  if (colorContrastRatio(BRAND_MARK_INK, normalized) >= minimum) {
+    return normalized;
+  }
+  for (let step = 1; step <= 20; step += 1) {
+    const candidate = mix(normalized, "#000000", step / 20);
+    if (colorContrastRatio(BRAND_MARK_INK, candidate) >= minimum) {
+      return candidate;
+    }
+  }
+  return "#241820";
+}
+
 function customPalette(custom: CustomAppearance): AppearancePalette {
   const rawPrimary = normalizeHex(custom.primary, DEFAULT_APPEARANCE.custom.primary);
   const background = normalizeHex(custom.background, DEFAULT_APPEARANCE.custom.background);
@@ -438,6 +465,12 @@ export function normalizeAppearanceSettings(
     preset,
     style,
     transparency: normalizeTransparency(value?.transparency),
+    showScheduleSourceBadge: typeof value?.showScheduleSourceBadge === "boolean"
+      ? value.showScheduleSourceBadge
+      : DEFAULT_APPEARANCE.showScheduleSourceBadge,
+    showScheduleRoomOwnerBadge: typeof value?.showScheduleRoomOwnerBadge === "boolean"
+      ? value.showScheduleRoomOwnerBadge
+      : DEFAULT_APPEARANCE.showScheduleRoomOwnerBadge,
     custom: {
       primary: normalizeHex(value?.custom?.primary ?? "", DEFAULT_APPEARANCE.custom.primary),
       background: normalizeHex(value?.custom?.background ?? "", DEFAULT_APPEARANCE.custom.background),
@@ -474,22 +507,12 @@ export function readAppearanceSettings(): AppearanceSettings {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) {
-      return {
-        preset: DEFAULT_APPEARANCE.preset,
-        style: DEFAULT_APPEARANCE.style,
-        transparency: DEFAULT_APPEARANCE.transparency,
-        custom: { ...DEFAULT_APPEARANCE.custom },
-      };
+      return normalizeAppearanceSettings(DEFAULT_APPEARANCE);
     }
     const parsed = JSON.parse(raw) as Partial<AppearanceSettings>;
     return normalizeAppearanceSettings(parsed);
   } catch {
-    return {
-      preset: DEFAULT_APPEARANCE.preset,
-      style: DEFAULT_APPEARANCE.style,
-      transparency: DEFAULT_APPEARANCE.transparency,
-      custom: { ...DEFAULT_APPEARANCE.custom },
-    };
+    return normalizeAppearanceSettings(DEFAULT_APPEARANCE);
   }
 }
 
@@ -509,12 +532,20 @@ export function applyAppearance(settings: AppearanceSettings): void {
   const normalized = normalizeAppearanceSettings(settings);
   const palette = resolveAppearancePalette(normalized);
   const root = document.documentElement;
+  const previousStyle = root.dataset.appearanceStyle;
+  const appearanceStyleChanged = previousStyle !== undefined && previousStyle !== normalized.style;
+  const mainContent = appearanceStyleChanged
+    ? document.querySelector<HTMLElement>(".main-content")
+    : null;
+  const preservedScrollTop = mainContent?.scrollTop ?? 0;
   const primaryRgb = rgbChannels(palette.primary);
   const shadowRgb = rgbChannels(mix(palette.primary, "#241820", 0.36));
   const contrast = inspectAppearanceContrast(normalized);
   const materialWeights = MATERIAL_STYLE_WEIGHTS[normalized.style];
   const materialStrength = 1 - normalized.transparency / 100;
   const materialPercent = (weight: number) => `${Math.round(weight * materialStrength * 100)}%`;
+  const brandMarkFrom = brandMarkPlate(mix(palette.primary, "#000000", 0.1));
+  const brandMarkTo = brandMarkPlate(mix(palette.primaryStrong, "#000000", 0.06));
   const values: Record<string, string> = {
     "--bg": palette.bg,
     "--surface": palette.surface,
@@ -524,6 +555,10 @@ export function applyAppearance(settings: AppearanceSettings): void {
     "--primary-strong": palette.primaryStrong,
     "--primary-soft": palette.primarySoft,
     "--on-primary": contrast.primaryForeground,
+    "--brand-mark-ink": BRAND_MARK_INK,
+    "--brand-mark-from": brandMarkFrom,
+    "--brand-mark-to": brandMarkTo,
+    "--brand-mark-plate": brandMarkFrom,
     "--text": palette.text,
     "--muted": palette.muted,
     "--faint": palette.faint,
@@ -549,7 +584,14 @@ export function applyAppearance(settings: AppearanceSettings): void {
   root.dataset.appearanceShell = "__TAURI_INTERNALS__" in window ? "tauri" : "web";
   root.dataset.appearanceTone = contrast.backgroundIsDark ? "dark" : "light";
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", palette.bg);
-  applyNativeWindowMaterial(normalized.style);
+  applyNativeWindowMaterial(normalized.style, root);
+  if (mainContent) {
+    window.requestAnimationFrame(() => {
+      if (mainContent.isConnected) {
+        mainContent.scrollTop = preservedScrollTop;
+      }
+    });
+  }
 }
 
 let lastNativeMaterialStyle: AppearanceStyleId | null = null;
@@ -569,7 +611,7 @@ function detectAppearancePlatform(): "windows" | "macos" | "linux" {
   return "linux";
 }
 
-function applyNativeWindowMaterial(style: AppearanceStyleId): void {
+function applyNativeWindowMaterial(style: AppearanceStyleId, root: HTMLElement): void {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
     return;
   }
@@ -578,8 +620,8 @@ function applyNativeWindowMaterial(style: AppearanceStyleId): void {
     return;
   }
 
-  // Windows 只要初始化一次稳定的 Acrylic 合成层。切换材质、拖动透明度时不再调用
-  // setEffects/clearEffects，避免 DWM 重建导致设置页卡住或短暂空白。
+  // Windows 只初始化一次稳定的 Acrylic 合成层。切换材质或拖动透明度时不再调用
+  // setEffects/clearEffects，避免 DWM 重建导致设置页卡住或窗口闪烁。
   if (platform === "windows") {
     if (windowsAcrylicState !== "idle") {
       return;
@@ -593,11 +635,13 @@ function applyNativeWindowMaterial(style: AppearanceStyleId): void {
         }
         await getCurrentWindow().setEffects({ effects: [Effect.Acrylic] });
         windowsAcrylicState = "ready";
+        root.dataset.appearanceNativeMaterial = "acrylic";
       })
       .catch(() => {
-        // Windows 10/旧驱动不支持时走纯 CSS 降级，且不在后续切换中反复重试。
+        // Windows 10 或旧驱动不支持时走纯 CSS 降级，并避免后续反复重试。
         if (request === nativeMaterialRequest) {
           windowsAcrylicState = "unavailable";
+          delete root.dataset.appearanceNativeMaterial;
         }
       });
     return;

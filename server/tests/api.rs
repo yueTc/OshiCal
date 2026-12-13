@@ -6,7 +6,8 @@ use chrono::{Duration, SecondsFormat, Utc};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use oshical_core::{
-    AddSubscription, AppService, NewSchedule, NewWeeklyScheduleRule, RuntimeSecrets, SqliteStore,
+    AddSubscription, AppService, NewSchedule, NewWeeklyScheduleRule, Platform, RuntimeSecrets,
+    SqliteStore,
 };
 use oshical_server::{build_router, AppState, RefreshJobManager, SecretVault, ServerUpdateManager};
 use serde_json::{json, Value};
@@ -18,35 +19,17 @@ async fn state() -> AppState {
     let store = SqliteStore::in_memory().await.expect("db");
     let service = AppService::new(store, RuntimeSecrets::default()).expect("service");
     let (hub, _) = broadcast::channel(32);
-    let secret_vault = SecretVault::from_material("test-master-key");
     AppState {
         service: Arc::new(service),
         api_token: Some(Arc::new("test-token".to_owned())),
-        secret_vault: secret_vault.clone(),
+        secret_vault: SecretVault::from_material("test-master-key"),
         hub,
         jobs: RefreshJobManager::new(),
         updates: ServerUpdateManager::new(
             std::env::temp_dir().join(format!("oshical-update-{}", uuid::Uuid::new_v4())),
         )
         .expect("updates"),
-        web: web_runtime(&secret_vault),
     }
-}
-
-/// 旧桌面端 API 的回归测试依赖 Bearer 令牌，所以测试里显式打开 legacy 开关。
-fn web_runtime(secret_vault: &SecretVault) -> Arc<oshical_server::WebRuntime> {
-    let mut config = oshical_server::WebConfig::from_env(true);
-    config.legacy_api_enabled = true;
-    let audit = oshical_core::web::AuditKey::new(
-        "test",
-        secret_vault
-            .derive_material(b"oshical:audit-hmac:v1")
-            .to_vec(),
-    );
-    let pepper = secret_vault
-        .derive_material(b"oshical:auth-pepper:v1")
-        .to_vec();
-    Arc::new(oshical_server::WebRuntime::build(config, audit, pepper))
 }
 
 fn auth_header() -> String {
@@ -111,6 +94,8 @@ async fn server_update_routes_require_auth_and_validate_settings() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["data"]["currentVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["data"]["channel"], "stable");
+    assert_eq!(value["data"]["latestChannel"], Value::Null);
     assert_eq!(value["data"]["autoCheckEnabled"], true);
     assert_eq!(value["data"]["autoUpdateEnabled"], false);
 
@@ -124,6 +109,7 @@ async fn server_update_routes_require_auth_and_validate_settings() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
+                        "channel": "beta",
                         "autoCheckEnabled": false,
                         "autoUpdateEnabled": true,
                         "updateWindowStart": "23:30",
@@ -139,6 +125,7 @@ async fn server_update_routes_require_auth_and_validate_settings() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["data"]["channel"], "beta");
     assert_eq!(value["data"]["autoCheckEnabled"], true);
     assert_eq!(value["data"]["autoUpdateEnabled"], true);
     assert_eq!(value["data"]["githubMirrorUrl"], "https://gh-proxy.com/");
@@ -204,6 +191,10 @@ async fn subscription_and_manual_schedule_round_trip_over_http() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&AddSubscription {
+                        platform: Platform::Bilibili,
+                        handle: None,
+                        profile_url: None,
+                        uploads_playlist_id: None,
                         mid: "100".to_owned(),
                         name: Some("测试主播".to_owned()),
                         avatar_url: None,
@@ -289,6 +280,10 @@ async fn fan_history_route_returns_current_count_and_recent_snapshots() {
     let streamer = state
         .service
         .add_subscription(AddSubscription {
+            platform: Platform::Bilibili,
+            handle: None,
+            profile_url: None,
+            uploads_playlist_id: None,
             mid: "99101".to_owned(),
             name: Some("粉丝历史主播".to_owned()),
             avatar_url: None,
@@ -352,6 +347,10 @@ async fn weekly_rule_round_trip_generates_weekly_schedule() {
     let streamer = state
         .service
         .add_subscription(AddSubscription {
+            platform: Platform::Bilibili,
+            handle: None,
+            profile_url: None,
+            uploads_playlist_id: None,
             mid: "99100".to_owned(),
             name: Some("周表主播".to_owned()),
             avatar_url: None,
@@ -487,7 +486,11 @@ async fn delete_mutation_replay_is_idempotent() {
     let state = state().await;
     let store = state.service.store();
     let streamer = store
-        .add_streamer_subscription(&AddSubscription {
+        .add_subscription(&AddSubscription {
+            platform: Platform::Bilibili,
+            handle: None,
+            profile_url: None,
+            uploads_playlist_id: None,
             mid: "1001".to_owned(),
             name: Some("回归主播".to_owned()),
             avatar_url: None,

@@ -48,7 +48,8 @@ docker compose up -d --no-deps oshical
 
 ```text
 ghcr.io/yuetc/oshical-server:<版本号>
-ghcr.io/yuetc/oshical-server:latest
+ghcr.io/yuetc/oshical-server:latest   # 正式版通道
+ghcr.io/yuetc/oshical-server:beta     # 测试版通道
 ```
 
 检查：
@@ -287,6 +288,8 @@ ORDER BY id;
 
 `raw_price` 保存平台上报的数值文本，醒目留言以元计，普通礼物和大航海保留其原始单位。`accounted_cents` 是程序计入对应类别营收的金额，单位为分。平台未提供可用 UID 时保存 `NULL`，银瓜子等计入金额为零的礼物也有记录。可用 `command = 'GUARD_BUY' AND guard_level = 3 AND accounted_cents = 190` 筛出计入 1.90 元的舰长事件。判断是否来自舰长红包或核实用户实付，还需对应的红包或订单凭据。
 
+明细从采集端升级后开始积累。
+
 ### 核对大航海金额
 
 采集端把 `GUARD_BUY`、`USER_TOAST_MSG` 和 `USER_TOAST_MSG_V2` 都写入明细表。`raw_price` 和 `quantity` 分别保存上报的价格和数量，`guard_unit` 保存数量单位。`guard_start_time`、`platform_timestamp`、`payflow_id`、`guard_source` 和 `guard_op_type` 记录消息提供的关联字段。Toast 的 `accounted_cents` 为 0。`GUARD_BUY` 沿用现有计价和去重口径，`guard_counted = 0` 表示该消息被现有规则去重，`NULL` 表示历史记录或不适用。价格原值用于比较直播间上报金额。核对实付或红包来源需要相应的订单或红包凭据。
@@ -294,18 +297,19 @@ ORDER BY id;
 在项目根目录用 SQLite 命令行运行以下只读查询，把数据库路径和场次 ID 换成实际值。
 
 ```sh
-sqlite3 -readonly /opt/oshical/data/oshical.db ".headers on" ".mode column" ".parameter set ?1 186" ".read docs/guard-reconciliation.sql"
+sqlite3 -readonly /opt/oshical/data/oshical.db ".headers on" ".mode column" ".parameter set ?1 186" ".read crates/core/src/store/guard-reconciliation.sql"
 ```
 
-查询按场次读取已落盘的消息，每条消息占一行，配对与接收顺序和保存批次无关。`paired_event_id` 指向另一条消息，`paired_raw_price` 便于对照原价。
+查询按场次读取已落盘的消息，每条消息占一行，配对与接收顺序和保存批次无关。`paired_event_id` 指向另一条消息，`paired_raw_price` 便于对照原价。`adjustment_cents` 是展示时应用的金额差额，舰长金额和总营收均加上该场差额。缺少可靠配对或有效价格时沿用原金额。
 
 | `match_status` | 含义 |
 | --- | --- |
 | `matched_payflow` | 两侧各有一个优先候选，支付流水号相同。 |
-| `candidate_exact_start` | 至少一侧缺支付流水号，UID、等级和开始时间完全相同，两侧各有一个优先候选。 |
-| `same_payflow_repeat` | 同命令、同支付流水号的重复记录，已保存的相关字段完全相同。 |
-| `payflow_conflict` | 两侧各有一个优先候选，支付流水号相同，双方提供的 UID 或等级有冲突。 |
-| `ambiguous` | 存在候选，但两侧未能唯一对应。同流水号收到不同金额或不同 Toast 版本时，也可能出现该状态。 |
+| `matched_exact_start` | 至少一侧缺支付流水号，UID、等级和开始时间完全相同，两侧各有一个优先候选。 |
+| `same_payflow_repeat` | 同一支付流水号下，UID、等级、开始时间、价格、数量均相同的重复记录。包括两种 Toast 上报。 |
+| `payflow_conflict` | 两侧各有一个优先候选，支付流水号相同，双方提供的 UID、等级或开始时间有冲突。 |
+| `quantity_conflict` | 双方上报的数量不一致。 |
+| `ambiguous` | 存在候选，但两侧未能唯一对应。同一流水号有金额或其他对账字段冲突时也会出现该状态。 |
 | `unmatched` | 缺少可关联的另一条消息。 |
 
 升级后的消息才有新增字段，历史场次保留原有明细。
@@ -333,31 +337,50 @@ sqlite3 -readonly /opt/oshical/data/oshical.db ".headers on" ".mode column" ".pa
 - 检查订阅源 `lastError`。
 - 检查模型费用和调用量。
 
-## 7. Windows 桌面端自动更新
+## 7. 桌面端与服务端双渠道自动更新
 
-桌面端通过 Tauri 官方 Updater 读取 GitHub Releases 的 `latest.json`：
+桌面端和服务端均支持 `stable` 正式版与 `beta` 测试版渠道。测试版渠道同时比较两个清单并优先选择更高版本；用户从测试版主动切回正式版时，会立即检查最新正式版并询问是否安装。若正式版低于当前测试版，界面会明确提示降级风险，只有二次确认后才执行；自动检测和定时更新始终不会降级。
 
 ```text
-https://github.com/yueTc/OshiCal/releases/latest/download/latest.json
+桌面正式版：https://github.com/yueTc/OshiCal/releases/latest/download/latest.json
+桌面测试版：https://github.com/yueTc/OshiCal/releases/download/desktop-beta/latest-beta.json
+服务端正式版：https://github.com/yueTc/OshiCal/releases/download/server-latest/latest-server.json
+服务端测试版：https://github.com/yueTc/OshiCal/releases/download/server-beta/latest-server.json
 ```
 
-发布流程：
+### 7.1 默认发布节奏
 
-1. 使用 `node scripts/set-version.mjs desktop <版本号>` 更新桌面端版本。
-2. 提交改动并推送 `desktop-v<版本号>` 标签。
-3. GitHub Actions 构建 NSIS 安装包，生成 `.sig` 与 `latest.json`。
-4. 检查正式 Release 资产与更新清单。
-5. 安装旧版本，确认客户端能检测、下载、校验、安装并重启到新版本。
-
-服务端使用独立版本与标签：
+有改动时默认只前进一个 PATCH：
 
 ```powershell
-node scripts/set-version.mjs server <服务端版本号>
-git tag server-v<服务端版本号>
-git push origin server-v<服务端版本号>
+npm run version:next-beta -- desktop
+git tag desktop-v<桌面测试版>
+git push origin desktop-v<桌面测试版>
+
+npm run version:next-beta -- server
+git tag server-v<服务端测试版>
+git push origin server-v<服务端测试版>
 ```
 
-`server-v*` 只更新 GHCR 镜像和固定标签 `server-latest` 下的服务端更新清单，不会触发桌面端发布。
+- 首次测试版示例：`0.3.21-beta.1`。
+- 同一 PATCH 的后续测试版只递增 `beta.N`，不再次前进 PATCH。
+- 测试完成后必须询问是否发布正式版；确认后执行：
+
+```powershell
+npm run version:promote-stable -- desktop
+npm run version:promote-stable -- server
+```
+
+- 正式版与测试版共享核心版本，例如 `0.3.21-beta.1` 提升为 `0.3.21`，不再额外增加 PATCH。
+- 正式版发布前，不得开始下一 PATCH。MINOR / MAJOR 升级必须由用户当次明确要求。
+
+### 7.2 发布检查
+
+1. GitHub Actions 构建 NSIS 安装包、生成 `.sig` 与 `latest.json`。
+2. 测试版 Release 必须标记 prerelease，并更新固定 `desktop-beta` 清单。
+3. `server-v*` 测试版更新 `server-beta`，不得移动 Docker `latest`；正式版才更新 `server-latest`。
+4. 安装旧版本，分别验证正式版与测试版渠道的检测、下载、签名校验、安装和重启。
+5. 验证正式版与测试版之间的切换升级；确认不会静默安装低版本。
 
 签名 Secrets：
 

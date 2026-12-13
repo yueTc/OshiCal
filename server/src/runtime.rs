@@ -10,14 +10,30 @@ use oshical_core::{
 };
 use tokio::sync::broadcast;
 
-use crate::api::{build_router, persist_changed_settings, AppState};
+use crate::api::{
+    build_router, persist_changed_settings, sync_runtime_secrets_from_vault, AppState,
+};
 use crate::config::ServerConfig;
 use crate::jobs::RefreshJobManager;
-use crate::secrets::{load_persisted_bili_secret, load_persisted_llm_secret, SecretVault};
+use crate::secrets::{
+    load_persisted_bili_secret, load_persisted_llm_secret, load_persisted_youtube_api_key,
+    load_persisted_youtube_oauth, load_persisted_youtube_web_session, seed_llm_secret_from_env,
+    seed_youtube_web_session_from_env, SecretVault,
+};
 use crate::sync_api;
 use crate::update_manager::ServerUpdateManager;
+use crate::youtube_oauth::{
+    init_youtube_runtime, runtime_youtube_access_token, youtube_feature_enabled, youtube_runtime,
+};
+
+// Retention bounds are checked hourly, so growth between checks is expected.
+const SYNC_RETENTION_DAYS: i64 = 7;
+const SYNC_RETENTION_ROWS: i64 = 10_000;
+const SYNC_RETENTION_PAYLOAD_BYTES: i64 = 20 * 1024 * 1024;
+const SYNC_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 pub async fn run_server(config: ServerConfig) -> Result<(), String> {
+    let youtube_config = config.youtube.clone();
     let store = SqliteStore::connect(&config.database_path)
         .await
         .map_err(|error| format!("打开数据库失败: {error}"))?;
@@ -40,11 +56,108 @@ pub async fn run_server(config: ServerConfig) -> Result<(), String> {
     if let Some(value) = config.proxy_port {
         settings.proxy_port = Some(value);
     }
+    settings.llm_reasoning_effort =
+        config.effective_llm_reasoning_effort(settings.llm_reasoning_effort);
+    settings.llm_parallelism = config.effective_llm_parallelism(settings.llm_parallelism);
     persist_changed_settings(&store, &persisted_settings, &settings)
         .await
         .map_err(|error| format!("保存服务端设置失败: {error}"))?;
     let secret_vault = SecretVault::from_env(config.api_token.as_deref(), &config.database_path);
+    // YouTube API Keys are user-scoped credentials. Never seed or inherit the
+    // server's API Key from process configuration; only SecretVault may provide it.
+    match seed_youtube_web_session_from_env(
+        &store,
+        &secret_vault,
+        youtube_config.web_session_cookie.as_deref(),
+    )
+    .await
+    {
+        Ok(true) => tracing::info!("已从环境变量写入 YouTube 网页会话"),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "写入环境变量 YouTube 网页会话失败"),
+    }
+    init_youtube_runtime(youtube_config)?;
+    // YouTube 凭据只能来自 SecretVault；这里统一解密一次，确认已保存的配置
+    // 可在启动后按需使用，同时只记录是否配置，不输出任何明文。
+    let persisted_youtube_api_key =
+        match load_persisted_youtube_api_key(&store, &secret_vault).await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(%error, "读取服务端 YouTube API Key 失败");
+                None
+            }
+        };
+    let mut persisted_youtube_oauth =
+        match load_persisted_youtube_oauth(&store, &secret_vault).await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(%error, "读取服务端 YouTube OAuth 凭据失败");
+                None
+            }
+        };
+    if settings.youtube_enabled && persisted_youtube_oauth.is_some() {
+        if let Err(error) = youtube_runtime()
+            .refresh_oauth_if_needed(&store, &secret_vault)
+            .await
+        {
+            tracing::warn!(code = error.code, "启动时刷新 YouTube OAuth 凭据失败");
+        }
+        // Reload even after an error: invalid_grant removes the dead grant and
+        // must not leave the pre-refresh token in the runtime snapshot.
+        persisted_youtube_oauth = match load_persisted_youtube_oauth(&store, &secret_vault).await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(%error, "刷新后重新读取 YouTube OAuth 凭据失败");
+                None
+            }
+        };
+    }
+    let persisted_youtube_web_session =
+        match load_persisted_youtube_web_session(&store, &secret_vault).await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(%error, "读取服务端 YouTube 网页会话失败");
+                None
+            }
+        };
+    let youtube_api_key_configured = persisted_youtube_api_key.is_some();
+    let youtube_oauth_configured = persisted_youtube_oauth
+        .as_ref()
+        .is_some_and(|persisted| !persisted.token.refresh_token.trim().is_empty());
+    let youtube_web_session_configured = persisted_youtube_web_session.is_some();
+    tracing::info!(
+        api_key = youtube_api_key_configured,
+        oauth = youtube_oauth_configured,
+        web_session = youtube_web_session_configured,
+        "YouTube 凭据状态已从 SecretVault 加载"
+    );
+    // 先把环境变量里的密钥写进 vault，再搬走 config.secrets。
+    match seed_llm_secret_from_env(
+        &store,
+        &secret_vault,
+        config.secrets.llm_api_key.as_deref(),
+        config.llm_base_url.as_deref(),
+    )
+    .await
+    {
+        Ok(true) => tracing::info!("已从环境变量写入模型密钥"),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "写入环境变量模型密钥失败"),
+    }
     let mut runtime_secrets = config.secrets;
+    // Enforce the user-configured boundary even for programmatically built configs.
+    runtime_secrets.youtube_api_key = None;
+    if let Some(persisted) = persisted_youtube_api_key {
+        runtime_secrets.youtube_api_key = Some(persisted.api_key);
+    }
+    if let Some(persisted) = persisted_youtube_oauth {
+        if let Some(access_token) = runtime_youtube_access_token(&persisted.token) {
+            runtime_secrets.youtube_oauth_access_token = Some(access_token);
+        }
+    }
+    if let Some(persisted) = persisted_youtube_web_session {
+        runtime_secrets.youtube_web_cookie = Some(persisted.cookie);
+    }
     let mut persisted_llm_binding = None;
     if let Some(persisted) = load_persisted_llm_secret(&store, &secret_vault)
         .await
@@ -85,10 +198,12 @@ pub async fn run_server(config: ServerConfig) -> Result<(), String> {
         web_config.audit_key_id.clone(),
         secret_vault
             .derive_material(b"oshical:audit-hmac:v1")
+            .map_err(|error| format!("派生审计密钥失败: {error}"))?
             .to_vec(),
     );
     let pepper = secret_vault
         .derive_material(b"oshical:auth-pepper:v1")
+        .map_err(|error| format!("派发会话 pepper 失败: {error}"))?
         .to_vec();
     let web = Arc::new(crate::web::WebRuntime::build(web_config, audit_key, pepper));
 
@@ -222,6 +337,53 @@ pub fn spawn_background_tasks(state: AppState) {
         .await;
     });
 
+    let youtube_oauth_state = state.clone();
+    tokio::spawn(async move {
+        run_poll_loop(
+            || async { Duration::from_secs(300) },
+            move |_| {
+                let state = youtube_oauth_state.clone();
+                let service = state.service.clone();
+                async move {
+                    match youtube_feature_enabled(service.store()).await {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(error) => {
+                            tracing::warn!(%error, "读取 YouTube 功能开关失败");
+                            return;
+                        }
+                    }
+                    let runtime = youtube_runtime();
+                    if !runtime.oauth_configured() {
+                        return;
+                    }
+                    match runtime
+                        .refresh_oauth_if_needed(service.store(), &state.secret_vault)
+                        .await
+                    {
+                        Ok(true) => {
+                            if let Err(error) =
+                                sync_runtime_secrets_from_vault(&state).await
+                            {
+                                tracing::warn!(%error, "YouTube OAuth 刷新后同步运行时凭据失败");
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(code = error.code, "YouTube OAuth 后台刷新失败");
+                            if let Err(sync_error) =
+                                sync_runtime_secrets_from_vault(&state).await
+                            {
+                                tracing::warn!(%sync_error, "YouTube OAuth 后台刷新失败后同步运行时凭据失败");
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+    });
+
     let sync_state = state.clone();
     tokio::spawn(async move {
         // start at current head: new connections replay history themselves, this
@@ -290,24 +452,32 @@ pub fn spawn_background_tasks(state: AppState) {
 
     let prune_state = state.clone();
     tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
         loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
             let store = prune_state.service.store();
             if let Err(error) = store
                 .prune_sync_changes(SyncPrunePolicy::Before(
-                    Utc::now() - ChronoDuration::days(30),
+                    Utc::now() - ChronoDuration::days(SYNC_RETENTION_DAYS),
                 ))
                 .await
             {
                 tracing::warn!(%error, "按时间清理同步日志失败");
             }
             if let Err(error) = store
-                .prune_sync_changes(SyncPrunePolicy::KeepLatest(100_000))
+                .prune_sync_changes(SyncPrunePolicy::KeepLatest(SYNC_RETENTION_ROWS))
                 .await
             {
                 tracing::warn!(%error, "按数量清理同步日志失败");
             }
-            tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+            if let Err(error) = store
+                .prune_sync_changes(SyncPrunePolicy::KeepPayloadBytes(
+                    SYNC_RETENTION_PAYLOAD_BYTES,
+                ))
+                .await
+            {
+                tracing::warn!(%error, "按容量清理同步日志失败");
+            }
+            tokio::time::sleep(SYNC_PRUNE_INTERVAL).await;
         }
     });
 }

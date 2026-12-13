@@ -2,6 +2,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "re
 import QRCode from "qrcode";
 import {
   Activity,
+  CircleAlert,
   CheckCircle2,
   Clock3,
   Cloud,
@@ -18,13 +19,13 @@ import {
   RefreshCw,
   Save,
   Search,
-  ShieldCheck,
   Target,
 } from "lucide-react";
 import type {
   AppSettings,
   BiliQrLoginPoll,
   BiliQrLoginStart,
+  LlmReasoningEffort,
   LlmTestInput,
   LlmTestReport,
   LlmDiscoveryInput,
@@ -33,7 +34,9 @@ import type {
   ServerUpdateInfo,
   ServerUpdateSettings,
   DataMode,
+  UpdateChannel,
 } from "../types";
+import { LLM_PARALLELISM_MAX, LLM_PARALLELISM_MIN } from "../types";
 import type { SecretInput } from "../lib/secret-types";
 import type { AppearanceSettings } from "../lib/appearance";
 import { explainError, openExternalUrl } from "../lib/api";
@@ -41,22 +44,30 @@ import {
   readClientGithubMirror,
   saveClientGithubMirror,
 } from "../lib/github-mirror";
-import { mergeServerSettings } from "../lib/sync";
+import { useStickyHeader } from "../lib/sticky-header";
+import {
+  mergeServerSettings,
+  normalizeLlmParallelism,
+  normalizeLlmReasoningEffort,
+} from "../lib/sync";
 import {
   checkForUpdate,
   currentAppVersion,
   downloadAndInstallUpdate,
   formatBytes,
+  readUpdateChannel,
   relaunchApplication,
+  saveUpdateChannel,
   type AvailableUpdate,
   type UpdateProgress,
 } from "../lib/updater";
 import type { DeviceInfo, JobProgress, SyncUiState } from "../lib/sync";
 import DeviceSyncPanel from "./DeviceSyncPanel";
 import AppearanceSettingsPanel from "./AppearanceSettings";
+import YouTubeSettingsPanel, { type YouTubeSettingsActions } from "./YouTubeSettingsPanel";
 import { ErrorBanner, Modal, Toggle } from "./ui";
 
-interface SettingsActions {
+interface SettingsActions extends YouTubeSettingsActions {
   save: (settings: AppSettings, secrets: SecretInput, autostart: boolean) => Promise<AppSettings>;
   testServer: (url: string, token: string) => Promise<string>;
   serverUpdate: () => Promise<ServerUpdateInfo>;
@@ -87,15 +98,26 @@ function settingsEqual(left: AppSettings, right: AppSettings): boolean {
     left.notificationsEnabled === right.notificationsEnabled &&
     left.liveStatsEnabled === right.liveStatsEnabled &&
     left.fertilityEnabled === right.fertilityEnabled &&
+    (left.youtubeEnabled ?? false) === (right.youtubeEnabled ?? false) &&
     left.llmBaseUrl === right.llmBaseUrl &&
     left.llmModel === right.llmModel &&
     left.llmPromptVersion === right.llmPromptVersion &&
+    (left.llmReasoningEffort ?? "auto") === (right.llmReasoningEffort ?? "auto") &&
+    (left.llmParallelism ?? LLM_PARALLELISM_MIN) === (right.llmParallelism ?? LLM_PARALLELISM_MIN) &&
     left.proxyPort === right.proxyPort
   );
 }
 
+const LLM_REASONING_OPTIONS: ReadonlyArray<{ value: LlmReasoningEffort; label: string }> = [
+  { value: "auto", label: "关闭" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+];
+
 function serverUpdateSettingsFromInfo(info: ServerUpdateInfo): ServerUpdateSettings {
   return {
+    channel: info.channel,
     autoCheckEnabled: info.autoCheckEnabled,
     autoUpdateEnabled: info.autoUpdateEnabled,
     updateWindowStart: info.updateWindowStart,
@@ -112,16 +134,15 @@ function serverUpdateAutoSettingsEqual(left: ServerUpdateSettings, right: Server
 }
 
 function serverUpdateSettingsEqual(left: ServerUpdateSettings, right: ServerUpdateSettings): boolean {
-  return serverUpdateAutoSettingsEqual(left, right)
+  return left.channel === right.channel
+    && serverUpdateAutoSettingsEqual(left, right)
     && left.githubMirrorUrl === right.githubMirrorUrl;
 }
 
 interface GithubMirrorFieldProps {
   label: string;
   ariaLabel: string;
-  description: string;
   value: string;
-  effectiveValue: string;
   dirty?: boolean;
   saving?: boolean;
   error?: string | null;
@@ -129,7 +150,6 @@ interface GithubMirrorFieldProps {
   onChange: (value: string) => void;
   onClear: () => void;
   onSave?: (value: string) => void;
-  scopeNote: string;
 }
 
 /**
@@ -139,9 +159,7 @@ interface GithubMirrorFieldProps {
 function GithubMirrorField({
   label,
   ariaLabel,
-  description,
   value,
-  effectiveValue,
   dirty = false,
   saving = false,
   error = null,
@@ -149,14 +167,12 @@ function GithubMirrorField({
   onChange,
   onClear,
   onSave,
-  scopeNote,
 }: GithubMirrorFieldProps) {
   const busy = saving || disabled;
   return (
     <div className="update-mirror-block">
       <div className="update-mirror-head">
         <strong>{label}</strong>
-        <span>{description}</span>
         {dirty ? <em>未保存</em> : null}
       </div>
       <div className={`github-mirror-input-row${onSave ? "" : " no-save"}`}>
@@ -186,9 +202,6 @@ function GithubMirrorField({
           </button>
         ))}
       </div>
-      <p className="form-hint">
-        当前生效：{effectiveValue}。{scopeNote}
-      </p>
     </div>
   );
 }
@@ -202,7 +215,6 @@ interface SettingsViewProps {
   biliConfigured: boolean;
   autostart: boolean;
   tauri: boolean;
-  mobileShell: boolean;
   serverMode: boolean;
   sync: SyncUiState;
   devices: DeviceInfo[];
@@ -227,7 +239,6 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   biliConfigured,
   autostart,
   tauri,
-  mobileShell,
   serverMode,
   sync,
   devices,
@@ -272,6 +283,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   const [leavePromptOpen, setLeavePromptOpen] = useState(false);
   const [leaveSaving, setLeaveSaving] = useState(false);
   const [appVersion, setAppVersion] = useState("");
+  const [updateChannel, setUpdateChannel] = useState<UpdateChannel>(readUpdateChannel);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AvailableUpdate | null>(null);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
@@ -280,6 +292,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress>({ downloaded: 0, total: null });
   const [serverUpdate, setServerUpdate] = useState<ServerUpdateInfo | null>(null);
   const [serverUpdateDraft, setServerUpdateDraft] = useState<ServerUpdateSettings>({
+    channel: "stable",
     autoCheckEnabled: true,
     autoUpdateEnabled: false,
     updateWindowStart: "03:00",
@@ -294,6 +307,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   const [githubMirrorError, setGithubMirrorError] = useState<string | null>(null);
   const [bloodhoundOpen, setBloodhoundOpen] = useState(false);
   const [bloodhoundBusy, setBloodhoundBusy] = useState(false);
+  const { stickyRef, stickyPinned } = useStickyHeader<HTMLDivElement>();
   const bloodhoundBusyRef = useRef(false);
   const serverUpdateDirtyRef = useRef(false);
   const serverUpdateRef = useRef<ServerUpdateInfo | null>(serverUpdate);
@@ -366,6 +380,27 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   }, [isDirty]);
 
   useEffect(() => {
+    if (
+      updateStatus !== "已切换到测试版渠道，将同时检查测试版和正式版中更高的版本。"
+      && updateStatus !== "已切换到正式版渠道，仅检查正式版更新。"
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setUpdateStatus((current) => (current === updateStatus ? null : current));
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [updateStatus]);
+
+  useEffect(() => {
+    if (!saved) {
+      return;
+    }
+    const timer = window.setTimeout(() => setSaved(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [saved]);
+
+  useEffect(() => {
     const merged = mergeServerSettings(settings, settings);
     const previousSaved = savedDraftRef.current;
     // Background refreshes update fields the user has not touched while
@@ -387,9 +422,12 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
         "autoAnalyzeImages",
         "liveStatsEnabled",
         "fertilityEnabled",
+        "youtubeEnabled",
         "llmBaseUrl",
         "llmModel",
         "llmPromptVersion",
+        "llmReasoningEffort",
+        "llmParallelism",
         "proxyPort",
       ] as const) {
         mergeUntouched(key);
@@ -404,9 +442,12 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     settings.livePollSeconds,
     settings.liveStatsEnabled,
     settings.fertilityEnabled,
+    settings.youtubeEnabled,
     settings.llmBaseUrl,
     settings.llmModel,
     settings.llmPromptVersion,
+    settings.llmReasoningEffort,
+    settings.llmParallelism,
     settings.proxyPort,
   ]);
 
@@ -744,6 +785,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
       apiKey: llmApiKey.trim() || undefined,
       model: current.llmModel.trim(),
       promptVersion: current.llmPromptVersion,
+      reasoningEffort: normalizeLlmReasoningEffort(current.llmReasoningEffort),
     };
     llmTestingRef.current = true;
     setLlmTesting(true);
@@ -839,6 +881,19 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     }
   }
 
+  function changeReasoningEffort(value: LlmReasoningEffort) {
+    markFormChanged();
+    setLlmReport(null);
+    setDraft((current) => ({ ...current, llmReasoningEffort: value }));
+  }
+
+  function changeParallelism(raw: string) {
+    markFormChanged();
+    const numeric = raw.trim() === "" ? LLM_PARALLELISM_MIN : Number(raw);
+    const clamped = normalizeLlmParallelism(numeric, LLM_PARALLELISM_MIN);
+    setDraft((current) => ({ ...current, llmParallelism: clamped }));
+  }
+
   async function save(): Promise<boolean> {
     if (savingRef.current) {
       return false;
@@ -849,7 +904,12 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     const submittedBiliCookie = biliCookie.trim();
     const submittedServerToken = serverToken.trim();
     const submittedAutoLaunch = autoLaunch;
-    const submittedDraft = draftRef.current;
+    const currentDraft = draftRef.current;
+    // 并行个数就是同一端点并发请求数，保存前只做 1..=8 的规范化，不再按账号数裁剪。
+    const submittedDraft: AppSettings = {
+      ...currentDraft,
+      llmParallelism: normalizeLlmParallelism(currentDraft.llmParallelism, LLM_PARALLELISM_MIN),
+    };
     setSaving(true);
     setError(null);
     setSaved(false);
@@ -1054,8 +1114,11 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     }
     setServerUpdateError(null);
     const submittedDraft = serverUpdateDraftRef.current;
+    const previousChannel = serverUpdateRef.current?.channel;
+    let savedValue: ServerUpdateInfo | null = null;
     try {
       const value = await actions.saveServerUpdateSettings(submittedDraft);
+      savedValue = value;
       const latestDraft = serverUpdateDraftRef.current;
       const nextDraft = serverUpdateSettingsEqual(latestDraft, submittedDraft)
         ? serverUpdateSettingsFromInfo(value)
@@ -1068,13 +1131,25 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
       );
       setServerUpdate(value);
       setServerUpdateDraft(nextDraft);
-      return true;
     } catch (updateError) {
       setServerUpdateError(explainError(updateError));
-      return false;
     } finally {
       finishServerUpdateAction();
     }
+    if (
+      savedValue
+      && previousChannel === "beta"
+      && submittedDraft.channel === "stable"
+      && savedValue.updateAvailable
+    ) {
+      const confirmed = window.confirm(
+        `已切换到正式版渠道，并获取到最新正式版 v${savedValue.latestVersion}（当前 v${savedValue.currentVersion}）。是否立即更新服务器？更新期间服务会短暂中断，系统会先备份数据，失败时自动回滚。如果正式版版本低于当前测试版，这一步会执行显式降级。`,
+      );
+      if (confirmed) {
+        await installServerUpdate(true);
+      }
+    }
+    return savedValue !== null;
   }
 
   async function checkServerUpdate() {
@@ -1091,8 +1166,11 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     }
   }
 
-  async function installServerUpdate() {
-    if (!window.confirm("确定立即更新服务器？更新期间服务会短暂中断，系统会先备份数据，失败时自动回滚。")) {
+  async function installServerUpdate(alreadyConfirmed = false) {
+    if (
+      !alreadyConfirmed
+      && !window.confirm("确定立即更新服务器？更新期间服务会短暂中断，系统会先备份数据，失败时自动回滚。")
+    ) {
       return;
     }
     if (!beginServerUpdateAction("install")) {
@@ -1108,18 +1186,22 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
     }
   }
 
-  async function checkUpdates() {
+  async function checkUpdates(
+    channel: UpdateChannel = updateChannel,
+    promptForUpdate = false,
+  ): Promise<AvailableUpdate | null> {
     if (updateActionRef.current !== null) {
-      return;
+      return null;
     }
     updateActionRef.current = "check";
     setUpdateChecking(true);
-    setUpdateStatus(null);
+    setUpdateStatus(channel === "stable" && promptForUpdate ? "正在获取最新正式版…" : null);
     setUpdateInfo(null);
     setUpdateInstalled(false);
     setUpdateProgress({ downloaded: 0, total: null });
+    let update: AvailableUpdate | null = null;
     try {
-      const update = await checkForUpdate();
+      update = await checkForUpdate(channel);
       setUpdateInfo(update);
       setUpdateStatus(update ? `发现新版本 v${update.version}` : "当前已是最新版本");
     } catch (updateError) {
@@ -1128,10 +1210,23 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
       updateActionRef.current = null;
       setUpdateChecking(false);
     }
+    if (
+      update
+      && promptForUpdate
+      && window.confirm(
+        `已切换到正式版渠道，并获取到最新正式版 v${update.version}（当前 v${update.currentVersion}）。是否立即安装？如果正式版版本低于当前测试版，这一步会执行显式降级。`,
+      )
+    ) {
+      await installUpdate(update, channel);
+    }
+    return update;
   }
 
-  async function installUpdate() {
-    if (!updateInfo || updateActionRef.current !== null) {
+  async function installUpdate(
+    update: AvailableUpdate | null = updateInfo,
+    channel: UpdateChannel = updateChannel,
+  ) {
+    if (!update || updateActionRef.current !== null) {
       return;
     }
     updateActionRef.current = "install";
@@ -1147,7 +1242,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
             ? `正在下载 ${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)}`
             : `已下载 ${formatBytes(progress.downloaded)}`,
         );
-      });
+      }, channel);
       setUpdateInstalled(true);
       setUpdateStatus("更新已安装，应用即将重启。");
     } catch (updateError) {
@@ -1156,6 +1251,26 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
       updateActionRef.current = null;
       setUpdateInstalling(false);
     }
+  }
+
+  async function switchUpdateChannel(channel: UpdateChannel) {
+    if (updateChecking || updateInstalling || channel === updateChannel) {
+      return;
+    }
+    const previousChannel = updateChannel;
+    setUpdateChannel(saveUpdateChannel(channel));
+    setUpdateInfo(null);
+    setUpdateInstalled(false);
+    setUpdateProgress({ downloaded: 0, total: null });
+    if (channel === "stable" && previousChannel === "beta") {
+      await checkUpdates(channel, true);
+      return;
+    }
+    setUpdateStatus(
+      channel === "beta"
+        ? "已切换到测试版渠道，将同时检查测试版和正式版中更高的版本。"
+        : "已切换到正式版渠道，仅检查正式版更新。",
+    );
   }
 
   async function restartForUpdate() {
@@ -1169,6 +1284,8 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
   const visibleModels = models.filter((model) =>
     model.toLowerCase().includes(modelSearch.trim().toLowerCase()),
   );
+  const llmReasoningEffort = normalizeLlmReasoningEffort(draft.llmReasoningEffort);
+  const llmParallelism = normalizeLlmParallelism(draft.llmParallelism, LLM_PARALLELISM_MIN);
   const serverUpdateRunning = serverUpdate?.status === "running";
   const serverUpdateActive =
     serverUpdate?.status === "requested" ||
@@ -1186,24 +1303,24 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
 
   return (
     <section className="page settings-page" onChangeCapture={markFormChanged}>
-      <header className="page-header">
-        <div>
-          <p className="eyebrow">PREFERENCES</p>
-          <h1>设置</h1>
-          <p className="page-subtitle">连接与多设备同步、服务端采集参数，以及只属于这台设备的通知和运行偏好。</p>
-        </div>
-        <button className="button primary" onClick={() => void save()} disabled={saving}>
-          <Save size={16} />
-          {saving ? "保存中…" : "保存设置"}
-        </button>
-      </header>
+      <div ref={stickyRef} className={`sticky-page-header settings-sticky ${stickyPinned ? "is-pinned" : ""}`}>
+        <header className="page-header">
+          <div>
+            <h1 className="schedule-title">设置</h1>
+          </div>
+          <button className="button primary" onClick={() => void save()} disabled={saving}>
+            <Save size={16} />
+            {saving ? "保存中…" : "保存设置"}
+          </button>
+        </header>
+      </div>
 
       {error ? <ErrorBanner message={error} /> : null}
       {saved ? <div className="success-banner"><CheckCircle2 size={16} />设置已保存</div> : null}
 
       <div className="settings-layout">
         <section className="settings-card span-2">
-          <header><h2>运行模式</h2><span>抓取任务只在一处运行，避免双写。</span></header>
+          <header><h2>运行模式</h2></header>
           {tauri ? (
             <div className="mode-grid">
               <button className={`mode-card ${draft.dataMode === "local" ? "active" : ""}`} onClick={() => setMode("local")}>
@@ -1218,9 +1335,9 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
               </button>
             </div>
           ) : (
-            <div className="browser-mode-note"><Cloud size={20} />{mobileShell ? "安卓端固定使用服务器模式，由服务器采集和抓取。" : "当前为服务器 Web 管理界面。"}</div>
+            <div className="browser-mode-note"><Cloud size={20} />当前为服务器 Web 管理界面。</div>
           )}
-          {(tauri || mobileShell) && draft.dataMode === "server" ? (
+          {tauri && draft.dataMode === "server" ? (
             <div className="form-grid">
               <label>
                 <span>服务器地址</span>
@@ -1293,7 +1410,26 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
               >
                 {serverUpdateRunning ? "更新执行中" : serverUpdate?.agentOnline ? "更新代理在线" : "更新代理未在线"}
               </span>
-              <span>由宿主机 systemd 更新代理执行镜像拉取、备份、重启和失败回滚。</span>
+              <div className="update-channel-control">
+                <div className="segmented" role="group" aria-label="服务器更新渠道">
+                  <button
+                    type="button"
+                    className={serverUpdateDraft.channel === "stable" ? "active" : undefined}
+                    onClick={() => updateServerUpdateDraft((current) => ({ ...current, channel: "stable" }))}
+                    disabled={serverUpdateLoading !== null || serverUpdateActive}
+                  >
+                    正式版
+                  </button>
+                  <button
+                    type="button"
+                    className={serverUpdateDraft.channel === "beta" ? "active" : undefined}
+                    onClick={() => updateServerUpdateDraft((current) => ({ ...current, channel: "beta" }))}
+                    disabled={serverUpdateLoading !== null || serverUpdateActive}
+                  >
+                    测试版
+                  </button>
+                </div>
+              </div>
             </header>
             <div className="server-update-metrics">
               <div>
@@ -1303,6 +1439,9 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
               <div>
                 <span>最新版本</span>
                 <strong>{serverUpdate?.latestVersion ? `v${serverUpdate.latestVersion}` : "尚未检查"}</strong>
+                {serverUpdate?.latestVersion && serverUpdate.latestChannel ? (
+                  <small>{serverUpdate.latestChannel === "beta" ? "测试版" : "正式版"}</small>
+                ) : null}
               </div>
               <div>
                 <span>更新状态</span>
@@ -1360,15 +1499,12 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
                     }}
                   />
                 </label>
-                <small>时间按 Asia/Shanghai 解释；开始时间晚于结束时间表示跨午夜。</small>
               </div>
             </div>
             <GithubMirrorField
               label="GitHub 镜像加速"
               ariaLabel="服务端 GitHub 镜像加速地址"
-              description="检查服务器版本时优先使用镜像，失败自动回退 GitHub 直连。"
               value={serverUpdateDraft.githubMirrorUrl}
-              effectiveValue={serverUpdate ? serverUpdate.githubMirrorUrl || "GitHub 直连" : "读取中…"}
               dirty={
                 serverUpdate !== null
                 && serverUpdateDraft.githubMirrorUrl !== serverUpdate.githubMirrorUrl
@@ -1380,7 +1516,6 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
               onClear={() => {
                 updateServerUpdateDraft((current) => ({ ...current, githubMirrorUrl: "" }));
               }}
-              scopeNote="只影响服务器版本检查；修改后点「保存更新设置」写入服务器，留空表示 GitHub 直连。"
             />
             <div className="inline-actions server-update-actions">
               <button
@@ -1452,15 +1587,11 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
 
         <div className="settings-section-heading span-2">
           <strong>{serverMode ? "服务端采集设置" : "本地采集设置"}</strong>
-          <span>
-            {serverMode
-              ? "这些参数由服务器执行并同步到所有设备；密钥仍只来自服务器环境变量。"
-              : "这些参数只在本机执行，不会上传到服务器。"}
-          </span>
+          {serverMode ? null : <span>这些参数只在本机执行，不会上传到服务器。</span>}
         </div>
 
         <section className="settings-card span-2">
-          <header><h2>网络代理</h2><span className="setting-scope server">{serverMode ? "服务端同步" : "本机"}</span><span>B 站和日程模型等 HTTP 请求统一通过 HTTP 代理。</span></header>
+          <header><h2>网络代理</h2><span className="setting-scope server">{serverMode ? "服务端同步" : "本机"}</span></header>
           <div className="form-grid proxy-grid">
             <label>
               <span>本机代理端口</span>
@@ -1490,22 +1621,15 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
                 <option value="google">Google（www.google.com）</option>
               </select>
             </label>
-            <div className="proxy-test-actions span-2">
-              <button
-                className="button secondary"
-                type="button"
-                onClick={() => void testProxy()}
-                disabled={proxyTesting}
-              >
-                {proxyTesting ? <LoaderCircle className="spin" size={16} /> : <Globe2 size={16} />}
-                {proxyTesting ? "正在测试 Google…" : "测试代理"}
-              </button>
-              <span className="form-hint">
-                {draft.proxyPort
-                  ? `请求将由${!tauri || draft.dataMode === "server" ? "服务器" : "本机"}发起，代理地址为 127.0.0.1:${draft.proxyPort}。`
-                  : "端口留空表示不使用代理；保存后对后续请求生效。"}
-              </span>
-            </div>
+            <button
+              className="button secondary proxy-test-button"
+              type="button"
+              onClick={() => void testProxy()}
+              disabled={proxyTesting}
+            >
+              {proxyTesting ? <LoaderCircle className="spin" size={16} /> : <Globe2 size={16} />}
+              {proxyTesting ? "正在测试 Google…" : "测试代理"}
+            </button>
           </div>
           {proxyReport ? (
             <div className={`proxy-test-result ${proxyReport.connected ? "is-connected" : "is-failed"}`} role="status">
@@ -1539,8 +1663,8 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
               checked={draft.liveStatsEnabled}
               onChange={(value) => setDraft((current) => ({ ...current, liveStatsEnabled: value }))}
               label="直播数据统计"
+              labelFirst
             />
-            <p className="form-hint">开启后可在主播库为单个主播订阅直播数据；原始弹幕和礼物事件不落盘。</p>
           </div>
         </section>
 
@@ -1597,23 +1721,35 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
 
         <div className="settings-section-heading span-2">
           <strong>本设备设置</strong>
-          <span>配色、通知、开机自启、侧栏宽度和窗口状态只保存在这台设备，不写入服务器。</span>
         </div>
 
         <AppearanceSettingsPanel value={appearance} onChange={onAppearanceChange} />
 
         <section className="settings-card device-local-settings">
-          <header><h2>提醒与运行</h2><span className="setting-scope local">仅本设备</span></header>
+          <header><h2>日程卡片</h2><span className="setting-scope local">桌面端</span></header>
           <div className="settings-stack">
-            <Toggle checked={draft.notificationsEnabled} onChange={(value) => setDraft((current) => ({ ...current, notificationsEnabled: value }))} label={mobileShell ? "开播通知" : "Windows 开播通知"} />
+            <Toggle
+              checked={appearance.showScheduleSourceBadge}
+              onChange={(showScheduleSourceBadge) => onAppearanceChange({ ...appearance, showScheduleSourceBadge })}
+              label="显示日程类型胶囊（预约、文本、图文等）"
+            />
+            <Toggle
+              checked={appearance.showScheduleRoomOwnerBadge}
+              onChange={(showScheduleRoomOwnerBadge) => onAppearanceChange({ ...appearance, showScheduleRoomOwnerBadge })}
+              label="显示直播间归属胶囊"
+            />
+          </div>
+        </section>
+
+        <section className="settings-card device-local-settings">
+          <header><h2>提醒与运行</h2><span className="setting-scope local">桌面端</span></header>
+          <div className="settings-stack">
+            <Toggle checked={draft.notificationsEnabled} onChange={(value) => setDraft((current) => ({ ...current, notificationsEnabled: value }))} label="Windows 开播通知" />
             {tauri ? <Toggle checked={autoLaunch} onChange={setAutoLaunch} label="开机自启" /> : null}
-            {tauri || mobileShell ? (
+            {tauri ? (
               <button className="button secondary" onClick={() => void actions.testNotification().catch((notificationError) => onError(explainError(notificationError)))}>
                 发送测试通知
               </button>
-            ) : null}
-            {tauri || mobileShell ? (
-              <p className="form-hint">{mobileShell ? "通知偏好只保存在本机；应用被系统回收后不会补发通知。" : "通知和窗口偏好不会同步到其他设备。关闭窗口后驻留托盘，不会补发启动时已经在直播的通知。"}</p>
             ) : null}
           </div>
         </section>
@@ -1622,12 +1758,30 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
           <section className="settings-card span-2 software-update-card">
             <header>
               <h2>软件更新</h2>
-              <span className="setting-scope local">仅桌面端</span>
-              <span>从 GitHub Releases 检查并安装经过 Tauri 签名校验的更新。</span>
+              <span className="setting-scope local">桌面端</span>
+              <div className="update-channel-control">
+                <div className="segmented" role="group" aria-label="桌面端更新渠道">
+                  <button
+                    type="button"
+                    className={updateChannel === "stable" ? "active" : undefined}
+                    onClick={() => switchUpdateChannel("stable")}
+                    disabled={updateChecking || updateInstalling}
+                  >
+                    正式版
+                  </button>
+                  <button
+                    type="button"
+                    className={updateChannel === "beta" ? "active" : undefined}
+                    onClick={() => switchUpdateChannel("beta")}
+                    disabled={updateChecking || updateInstalling}
+                  >
+                    测试版
+                  </button>
+                </div>
+              </div>
             </header>
             <div className="update-version-row">
               <div className="update-version">
-                <span>当前版本</span>
                 <strong>{appVersion ? `v${appVersion}` : "读取中…"}</strong>
               </div>
               <button className="button secondary" onClick={() => void checkUpdates()} disabled={updateChecking || updateInstalling}>
@@ -1674,9 +1828,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
             <GithubMirrorField
               label="GitHub 镜像加速"
               ariaLabel="客户端 GitHub 镜像加速地址"
-              description="检查桌面端更新和下载发布包时优先使用镜像，失败自动回退 GitHub 直连。"
               value={githubMirrorDraft}
-              effectiveValue={githubMirrorEffective || "GitHub 直连"}
               dirty={clientMirrorDirty}
               saving={githubMirrorSaving}
               error={githubMirrorError}
@@ -1686,16 +1838,23 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
               }}
               onSave={(value) => void saveGithubMirror(value)}
               onClear={() => void saveGithubMirror("")}
-              scopeNote="只影响当前设备的桌面端更新，保存在本机，不下发服务器。"
             />
-            <p className="form-hint">
-              更新安装需要网络连接。Windows 会在安装完成后自动退出并重新启动；服务器 Web 界面随服务端镜像更新，不在此处处理。
-            </p>
           </section>
         ) : null}
 
         <section className="settings-card span-2">
-          <header><h2>日程识别模型</h2><span className="setting-scope server">{serverMode ? "服务端同步" : "本机"}</span><span>动态文字和图片分别结构化，OpenAI-Compatible 接口。</span></header>
+          <header>
+            <h2>日程识别模型</h2>
+            <span className="setting-scope server">{serverMode ? "服务端同步" : "本机"}</span>
+            <div className="card-header-toggle">
+              <Toggle
+                checked={draft.autoAnalyzeImages}
+                onChange={(value) => setDraft((current) => ({ ...current, autoAnalyzeImages: value }))}
+                label=""
+                ariaLabel="自动分析动态文字和日程图片"
+              />
+            </div>
+          </header>
           <div className="form-grid">
             <label>
               <span>Base URL</span>
@@ -1757,22 +1916,33 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
                 />
               </label>
             ) : null}
-            <div className="secret-state">
-              <ShieldCheck size={17} />
-              <span>
-                {serverMode
-                  ? secrets.llmConfigured
-                    ? "模型密钥已由服务端加密保存，不会明文回显，并同步到已授权设备"
-                    : "服务端尚未配置模型密钥"
-                  : secrets.llmConfigured
-                    ? "模型密钥已安全保存"
-                    : "尚未配置模型密钥"}
-              </span>
+            <div className="stacked-field">
+              <span>思考程度</span>
+              <select
+                value={llmReasoningEffort}
+                onChange={(event) => changeReasoningEffort(event.target.value as LlmReasoningEffort)}
+                aria-label="思考程度"
+              >
+                {LLM_REASONING_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </select>
             </div>
-            <div className="settings-stack span-2">
-              <Toggle checked={draft.autoAnalyzeImages} onChange={(value) => setDraft((current) => ({ ...current, autoAnalyzeImages: value }))} label="自动分析动态文字和日程图片" />
-              <p className="form-hint">动态自由文本只使用大模型分析；带预约卡片的动态不再调用模型；未配置模型时仅处理预约卡片中明确的结构化时间。</p>
-            </div>
+            <label>
+              <span>并行个数</span>
+              <div className="input-suffix">
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={LLM_PARALLELISM_MIN}
+                  max={LLM_PARALLELISM_MAX}
+                  step={1}
+                  value={llmParallelism}
+                  onChange={(event) => changeParallelism(event.target.value)}
+                />
+                <em>路</em>
+              </div>
+            </label>
             <div className="llm-test-panel span-2">
               <div className="inline-actions">
                 <button className="button secondary" onClick={() => void testLlm()} disabled={llmTesting}>
@@ -1818,12 +1988,25 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
             <header>
               <h2>B 站登录与 Cookie</h2>
               <span className={`setting-scope ${serverMode ? "server" : "local"}`}>
-                {serverMode ? "服务器" : "仅本设备"}
+                {serverMode ? "服务器" : "桌面端"}
               </span>
-              <span>
-                {serverMode
-                  ? "二维码由服务器生成，Cookie 只加密保存在服务器。"
-                  : "登录后自动保存到 Windows 凭据管理器。"}
+              {serverMode ? (
+                <span className={`server-login-pill ${biliConfigured ? "is-online" : "is-offline"}`}>
+                  {biliConfigured ? "服务端已登录" : "服务端未登录"}
+                </span>
+              ) : (
+                <span>登录后自动保存到 Windows 凭据管理器。</span>
+              )}
+              <span
+                className="bili-account-help"
+                tabIndex={0}
+                aria-label="账号风控提示"
+                aria-describedby="bili-account-risk-tip"
+              >
+                <CircleAlert size={17} aria-hidden="true" />
+                <span id="bili-account-risk-tip" className="bili-account-tooltip" role="tooltip">
+                  为降低账号风控对日常使用的影响，建议尽量不要使用日常主力 B 站账号登录。
+                </span>
               </span>
             </header>
             <div className="bili-login-actions">
@@ -1842,11 +2025,7 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
               </button>
             </div>
             {browserLoginHint ? <p className="form-hint login-hint">{browserLoginHint}</p> : null}
-            {serverMode ? (
-              <p className="form-hint">
-                手机扫码后由服务器直接接收 Cookie；客户端不会收到或保存服务器 Cookie。
-              </p>
-            ) : (
+            {serverMode ? null : (
               <div className="form-grid">
                 <label>
                   <span>手动填写 SESSDATA / Cookie（可选）</span>
@@ -1860,6 +2039,18 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
             )}
           </section>
         ) : null}
+
+        <YouTubeSettingsPanel
+          enabled={draft.youtubeEnabled ?? false}
+          active={settings.youtubeEnabled ?? false}
+          serverMode={serverMode}
+          actions={actions}
+          onEnabledChange={(enabled) => {
+            markFormChanged();
+            setDraft((current) => ({ ...current, youtubeEnabled: enabled }));
+          }}
+          onError={onError}
+        />
       </div>
 
       {bloodhoundOpen ? (
@@ -1975,7 +2166,6 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
               <button className="button secondary" onClick={() => void startQrLogin()} disabled={qrLoading}>
                 <RefreshCw size={16} />重新生成
               </button>
-              <button className="button secondary" onClick={closeQrLogin}>关闭</button>
             </>
           }
         >
@@ -1998,7 +2188,6 @@ const SettingsView = forwardRef<SettingsViewHandle, SettingsViewProps>(function 
           title="选择模型"
           onClose={() => setModelsOpen(false)}
           wide
-          footer={<button className="button secondary" onClick={() => setModelsOpen(false)}>关闭</button>}
         >
           <div className="model-picker">
             <div className="search-input compact">
