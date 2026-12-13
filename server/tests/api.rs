@@ -19,17 +19,37 @@ async fn state() -> AppState {
     let store = SqliteStore::in_memory().await.expect("db");
     let service = AppService::new(store, RuntimeSecrets::default()).expect("service");
     let (hub, _) = broadcast::channel(32);
+    let secret_vault = SecretVault::from_material("test-master-key");
     AppState {
         service: Arc::new(service),
         api_token: Some(Arc::new("test-token".to_owned())),
-        secret_vault: SecretVault::from_material("test-master-key"),
+        secret_vault: secret_vault.clone(),
         hub,
         jobs: RefreshJobManager::new(),
         updates: ServerUpdateManager::new(
             std::env::temp_dir().join(format!("oshical-update-{}", uuid::Uuid::new_v4())),
         )
         .expect("updates"),
+        web: web_runtime(&secret_vault),
     }
+}
+
+/// 旧桌面端 API 的回归测试依赖 Bearer 令牌，所以测试里显式打开 legacy 开关。
+fn web_runtime(secret_vault: &SecretVault) -> Arc<oshical_server::WebRuntime> {
+    let mut config = oshical_server::WebConfig::from_env(true);
+    config.legacy_api_enabled = true;
+    let audit = oshical_core::web::AuditKey::new(
+        "test",
+        secret_vault
+            .derive_material(b"oshical:audit-hmac:v1")
+            .expect("audit key")
+            .to_vec(),
+    );
+    let pepper = secret_vault
+        .derive_material(b"oshical:auth-pepper:v1")
+        .expect("pepper")
+        .to_vec();
+    Arc::new(oshical_server::WebRuntime::build(config, audit, pepper))
 }
 
 fn auth_header() -> String {
@@ -197,7 +217,7 @@ async fn subscription_and_manual_schedule_round_trip_over_http() {
                         uploads_playlist_id: None,
                         mid: "100".to_owned(),
                         name: Some("测试主播".to_owned()),
-                        avatar_url: None,
+                        avatar_url: Some("data:image/png;base64,iVBORw0KGgo=".to_owned()),
                         room_id: Some("12345".to_owned()),
                         aliases: Some(vec!["小测".to_owned()]),
                         schedule_enabled: true,
@@ -286,7 +306,7 @@ async fn fan_history_route_returns_current_count_and_recent_snapshots() {
             uploads_playlist_id: None,
             mid: "99101".to_owned(),
             name: Some("粉丝历史主播".to_owned()),
-            avatar_url: None,
+            avatar_url: Some("data:image/png;base64,iVBORw0KGgo=".to_owned()),
             room_id: Some("12345".to_owned()),
             aliases: None,
             schedule_enabled: true,
@@ -353,7 +373,7 @@ async fn weekly_rule_round_trip_generates_weekly_schedule() {
             uploads_playlist_id: None,
             mid: "99100".to_owned(),
             name: Some("周表主播".to_owned()),
-            avatar_url: None,
+            avatar_url: Some("data:image/png;base64,iVBORw0KGgo=".to_owned()),
             room_id: Some("12345".to_owned()),
             aliases: None,
             schedule_enabled: true,

@@ -27,17 +27,37 @@ async fn state() -> AppState {
 fn state_with_store(store: SqliteStore) -> AppState {
     let service = AppService::new(store, RuntimeSecrets::default()).expect("service");
     let (hub, _) = broadcast::channel(64);
+    let secret_vault = SecretVault::from_material("test-master-key");
     AppState {
         service: Arc::new(service),
         api_token: Some(Arc::new("test-token".to_owned())),
-        secret_vault: SecretVault::from_material("test-master-key"),
+        secret_vault: secret_vault.clone(),
         hub,
         jobs: RefreshJobManager::new(),
         updates: ServerUpdateManager::new(
             std::env::temp_dir().join(format!("oshical-sync-update-{}", uuid::Uuid::new_v4())),
         )
         .expect("updates"),
+        web: web_runtime(&secret_vault),
     }
+}
+
+/// 旧桌面端 API 的回归测试依赖 Bearer 令牌，所以测试里显式打开 legacy 开关。
+fn web_runtime(secret_vault: &SecretVault) -> Arc<oshical_server::WebRuntime> {
+    let mut config = oshical_server::WebConfig::from_env(true);
+    config.legacy_api_enabled = true;
+    let audit = oshical_core::web::AuditKey::new(
+        "test",
+        secret_vault
+            .derive_material(b"oshical:audit-hmac:v1")
+            .expect("audit key")
+            .to_vec(),
+    );
+    let pepper = secret_vault
+        .derive_material(b"oshical:auth-pepper:v1")
+        .expect("pepper")
+        .to_vec();
+    Arc::new(oshical_server::WebRuntime::build(config, audit, pepper))
 }
 
 async fn call_json(

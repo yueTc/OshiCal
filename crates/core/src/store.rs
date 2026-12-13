@@ -2303,11 +2303,10 @@ impl SqliteStore {
 
     /// 按日程 id 反查所属主播；不存在时返回 `None`（供权限层统一转 404）。
     pub async fn schedule_streamer_id(&self, id: i64) -> AppResult<Option<i64>> {
-        let streamer_id =
-            sqlx::query_scalar("SELECT streamer_id FROM schedules WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let streamer_id = sqlx::query_scalar("SELECT streamer_id FROM schedules WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(streamer_id)
     }
 
