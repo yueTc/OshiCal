@@ -73,6 +73,25 @@ pub async fn run_server(config: ServerConfig) -> Result<(), String> {
     let (hub, _) = broadcast::channel(256);
     let updates = ServerUpdateManager::new(config.update_dir.clone())
         .map_err(|error| format!("初始化服务器更新管理器失败: {error}"))?;
+
+    // 多用户网页端：配置先校验，再用主密钥派生「用途隔离」的子密钥。
+    // 审计链与会话令牌共用同一个主密钥但不同 personalization，换主密钥即整体失效。
+    let bind_is_loopback = config.bind.ip().is_loopback();
+    let web_config = crate::web::WebConfig::from_env(bind_is_loopback);
+    web_config
+        .validate(bind_is_loopback)
+        .map_err(|error| format!("网页端配置无效: {error}"))?;
+    let audit_key = oshical_core::web::AuditKey::new(
+        web_config.audit_key_id.clone(),
+        secret_vault
+            .derive_material(b"oshical:audit-hmac:v1")
+            .to_vec(),
+    );
+    let pepper = secret_vault
+        .derive_material(b"oshical:auth-pepper:v1")
+        .to_vec();
+    let web = Arc::new(crate::web::WebRuntime::build(web_config, audit_key, pepper));
+
     let state = AppState {
         service: Arc::new(service),
         api_token: config.api_token.map(Arc::new),
@@ -80,6 +99,7 @@ pub async fn run_server(config: ServerConfig) -> Result<(), String> {
         hub,
         jobs: RefreshJobManager::new(),
         updates,
+        web,
     };
     spawn_background_tasks(state.clone());
     let router = build_router(state);

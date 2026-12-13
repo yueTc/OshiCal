@@ -2,16 +2,6 @@
 
 ## 构建约束（强制）
 
-- 禁止在当前工作区或当前主机执行任何会产生构建/编译产物的命令，包括但不限于：
-  - `cargo build`、`cargo test`、`cargo check`、`cargo clippy`、`cargo run`
-  - `npm run build`、`npm run build:web`、`npm run build:desktop`、`npm run build:portable`
-  - `npx tauri build`、`npx tauri dev`
-  - `docker build`、镜像构建或其它本地编译流程
-- 当前工作区只用于源码阅读、编辑、静态分析和文档修改。
-- 需要构建、测试或产物验证时，必须使用 CI（GitHub Actions）或用户指定的外部构建机，不得在本工作区本地执行。
-- 不得在 `.codex/worktrees`、用户目录或 C 盘创建 `target` 构建缓存；确需构建时只在用户明确指定的外部环境进行。
-- 未经用户明确要求，不得删除或覆盖已有发布产物；新增产物应放在用户指定的发布目录。
-
-## 例外
-
-只有在用户当次明确要求“在本机构建”时，才可执行构建命令；执行前仍应确认输出目录，避免在 C 盘或 worktree 中产生 `target`。
+- 需要编译、打包或运行会产生编译产物的测试时，默认在本机执行。用户明确要求使用 GitHub 编译时，才使用 GitHub Actions 构建。用户指定其他构建机时，按指定环境执行。
+- 本机执行前核对输出目录。Cargo 构建缓存留在 D 盘项目目录，不得在 `.codex/worktrees`、用户目录或 C 盘创建 `target`。
+- 默认将本机交付产物放入 `D:\work\guanrenchi\release` 下的独立版本目录。用户指定其他输出目录时，按指定目录执行。未经用户明确要求，不得删除或覆盖已有发布产物。

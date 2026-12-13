@@ -35,6 +35,7 @@ import type {
 import { addDays, eventDayKey, inputDateTime, localDateKey, rangeAroundDays, rollingDays, timeLabel } from "../lib/dates";
 import { explainError, openExternalUrl } from "../lib/api";
 import { matchLiveSchedules } from "../lib/live-schedule";
+import { useStickyHeader } from "../lib/sticky-header";
 import { timelineAnchorCompensation, timelineDragScrollTop, visibleTimelineDayKeys } from "../lib/timeline-layout";
 import { Avatar, EmptyState, ErrorBanner, Modal, SubscriptionSelect } from "./ui";
 
@@ -281,6 +282,7 @@ export default function ScheduleView({
   const suppressClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gridWheelTimerRef = useRef<number | null>(null);
   const pageRef = useRef<HTMLElement>(null);
+  const { stickyRef: scheduleStickyRef, stickyPinned: scheduleStickyPinned } = useStickyHeader<HTMLDivElement>();
   const gridRef = useRef<HTMLDivElement>(null);
   const timelineViewportRef = useRef<HTMLDivElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
@@ -1395,6 +1397,10 @@ export default function ScheduleView({
 
   return (
     <section ref={pageRef} className="page schedule-page" aria-label="直播日程">
+      <div
+        ref={scheduleStickyRef}
+        className={`sticky-page-header schedule-sticky ${scheduleStickyPinned ? "is-pinned" : ""}`}
+      >
       <header className="page-header schedule-toolbar">
         <div>
           <h1 className="schedule-title">直播日程</h1>
@@ -1484,13 +1490,6 @@ export default function ScheduleView({
         </div>
       </header>
 
-      <div
-        key={viewMode}
-        className={`schedule-view-surface${viewEnterAnimation ? " is-entering" : ""}`}
-        onAnimationEnd={(event) => {
-          if (event.target === event.currentTarget) setViewEnterAnimation(false);
-        }}
-      >
       <div className="day-navigator">
         <button className="icon-button" onClick={() => shiftAnchor(-1)} aria-label="前移一天">
           <ChevronLeft size={19} />
@@ -1512,6 +1511,15 @@ export default function ScheduleView({
           <ChevronRight size={19} />
         </button>
       </div>
+      </div>
+
+      <div
+        key={viewMode}
+        className={`schedule-view-surface${viewEnterAnimation ? " is-entering" : ""}`}
+        onAnimationEnd={(event) => {
+          if (event.target === event.currentTarget) setViewEnterAnimation(false);
+        }}
+      >
 
       {error ? <ErrorBanner message={error} onRetry={() => void load(true)} /> : null}
 
@@ -1703,7 +1711,9 @@ export default function ScheduleView({
               <div className="live-revenue-breakdown">
                 <span>礼物 {liveEventsUnavailable ? "—" : formatMoney(liveModal.session.giftRevenueCents)}</span>
                 <span>SC {liveEventsUnavailable ? "—" : formatMoney(liveModal.session.superChatRevenueCents)}</span>
-                <span>舰长 {liveEventsUnavailable ? "—" : formatMoney(liveModal.session.guardRevenueCents)}</span>
+                <span title="按平台通知逐笔对账，遇到缺失或冲突时沿用原金额">
+                  舰长 {liveEventsUnavailable ? "—" : formatMoney(liveModal.session.guardRevenueCents)}
+                </span>
               </div>
               {liveEventsUnavailable ? (
                 <p className="form-hint live-stats-error-note">

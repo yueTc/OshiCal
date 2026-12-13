@@ -78,7 +78,7 @@ docs/                 设计与发布文档
 
 ## Android（预发布）
 
-源码与 CI 构建可用，功能未完成：没有真机安装、通知点击与扫码登录的验证记录，没有后台保活、FCM 推送与应用内更新，通知仅在应用存活期间产生。APK 由 `.github/workflows/android.yml` 产出（`OshiCal-0.3.6-universal-release.apk`，四个 ABI 合并打包，约 110 MB），侧载安装，首次启动强制服务器模式。
+源码与 CI 构建可用，功能未完成：没有真机安装、通知点击与扫码登录的验证记录，没有后台保活、FCM 推送与应用内更新，通知仅在应用存活期间产生。APK 由 `.github/workflows/android.yml` 分别产出 `arm64-v8a` 与 `armeabi-v7a` 两个拆分包，并在 release 构建中裁剪符号；按现有 0.3.6 universal 包分析估算，两包分别约 21 MiB 与 15 MiB（尚待新一轮 CI 实测）。侧载安装，首次启动强制服务器模式。
 
 边界与验收清单见 [docs/22-android-client.md](docs/22-android-client.md)。
 
@@ -147,6 +147,22 @@ WantedBy=multi-user.target
 | `OSHICAL_FERTILITY_URL` | 空 | 覆盖 LAPLACE 数据抓取地址（自建中转时使用） |
 
 `compose.yaml` 另读 `OSHICAL_IMAGE` 与 `OSHICAL_PORT`。
+
+### 多用户网页端
+
+服务端内置一套多用户网页端（`/api/web/v1` + `dist-web` 静态资源）：主播日程全局共享，用户只隔离订阅、偏好、个人信息与反馈；「主播维护员」是按主播授予的单点授权，不是全局角色。
+
+```powershell
+npm run dev:webapp             # 开发：vite 在 1421，/api 代理到 127.0.0.1:8787
+npm run build:webapp           # 产物：dist-web
+$env:OSHICAL_WEB_DIR = './dist-web'
+```
+
+首次部署需要设置 `OSHICAL_ADMIN_SETUP_TOKEN`，打开 `/setup` 创建第一个管理员；创建成功后 `/setup` 永久关闭，该变量可清空。生产必须配置 `OSHICAL_PUBLIC_ORIGIN`（https）、`OSHICAL_SECRETS_KEY`（派生会话 pepper 与审计 HMAC 密钥），并把 `OSHICAL_LEGACY_API_ENABLED` 保持为 `false`，旧 `/api/*` 会统一返回 404。
+
+安全相关默认值：会话 Cookie 为 `HttpOnly` + `SameSite=Lax`（https 下自动使用 `__Host-` 前缀），写操作要求 `X-CSRF-Token` 与同源校验，口令 12–128 字符 Argon2id，验证码走服务端 Turnstile 校验，邮件走 Resend HTTP API。审计为追加式 HMAC 哈希链，库表触发器拒绝 UPDATE/DELETE。
+
+细节见 [docs/23-multiuser-web-platform-plan.md](docs/23-multiuser-web-platform-plan.md)、[docs/24-web-implementation-contract.md](docs/24-web-implementation-contract.md)、[docs/25-web-deployment.md](docs/25-web-deployment.md)。
 
 ### 服务端更新
 
@@ -268,6 +284,9 @@ https://github.com/yueTc/OshiCal/releases/download/server-latest/latest-server.j
 - [docs/21-release-desktop-0.3.6.md](docs/21-release-desktop-0.3.6.md)
 - [docs/21-release-server-0.3.11.md](docs/21-release-server-0.3.11.md)
 - [docs/22-android-client.md](docs/22-android-client.md)
+- [docs/23-multiuser-web-platform-plan.md](docs/23-multiuser-web-platform-plan.md)
+- [docs/24-web-implementation-contract.md](docs/24-web-implementation-contract.md)
+- [docs/25-web-deployment.md](docs/25-web-deployment.md)
 
 ## 赞助
 

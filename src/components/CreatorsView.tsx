@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent as ReactDragEvent } from "react";
 import {
   BadgeCheck,
+  ArrowLeft,
   CalendarClock,
+  CircleDollarSign,
   ChevronDown,
   ChevronUp,
   Clock3,
@@ -15,6 +17,7 @@ import {
   Search,
   TrendingUp,
   Settings2,
+  Trophy,
   Trash2,
   UserPlus,
   UsersRound,
@@ -25,6 +28,10 @@ import type {
   FanHistory,
   FertilitySnapshot,
   LinkedAccount,
+  LiveRevenueSummary,
+  RevenuePeriod,
+  RevenueRangeSelection,
+  RevenueWindows,
   RefreshProgress,
   RefreshReport,
   Streamer,
@@ -45,6 +52,15 @@ import {
   formatNextPeriod,
 } from "../lib/fertility";
 import { localDateKey } from "../lib/dates";
+import {
+  REVENUE_PERIODS,
+  chinaDateKey,
+  chinaMonthKey,
+  chinaRevenueWindows,
+  defaultRevenueRangeSelection,
+  formatRevenue,
+  revenueAmount,
+} from "../lib/revenue";
 import { Avatar, EmptyState, ErrorBanner, Modal, Toggle } from "./ui";
 
 const A_SOUL_OFFICIAL_MID = "703007996";
@@ -70,6 +86,7 @@ interface CreatorActions {
   refresh: (id: number) => Promise<RefreshReport>;
   fanHistory: (streamerId: number, days?: number) => Promise<FanHistory>;
   refreshFans: (streamerId: number) => Promise<FanHistory>;
+  revenueSummaries: (windows: RevenueWindows, streamerId?: number) => Promise<LiveRevenueSummary[]>;
   fertility: (refresh: boolean) => Promise<FertilitySnapshot>;
   listWeeklyRules: (streamerId: number) => Promise<WeeklyScheduleRule[]>;
   createWeeklyRule: (input: NewWeeklyScheduleRuleInput) => Promise<WeeklyScheduleRule>;
@@ -94,6 +111,21 @@ const FAN_COMPACT_FORMATTER = new Intl.NumberFormat("zh-CN", {
   notation: "compact",
   maximumFractionDigits: 1,
 });
+const REVENUE_UPDATED_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+const REVENUE_RANGE_DATE_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+});
 
 function formatFanCount(value: number | null | undefined): string {
   return value === null || value === undefined ? "--" : FAN_COMPACT_FORMATTER.format(value);
@@ -113,6 +145,51 @@ function formatFanChange(value: number | null): string {
     return "首次采集";
   }
   return `${value > 0 ? "+" : ""}${FAN_COUNT_FORMATTER.format(value)}`;
+}
+
+function formatRevenueRangeDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return "--";
+  }
+  return REVENUE_RANGE_DATE_FORMATTER.format(date);
+}
+
+function formatRevenueWindowHint(period: RevenuePeriod, windows: RevenueWindows): string {
+  const from = period === "day"
+    ? windows.dayFrom
+    : period === "week"
+      ? windows.weekFrom
+      : period === "month"
+        ? windows.monthFrom
+        : windows.yearFrom;
+  const to = period === "day"
+    ? windows.dayTo
+    : period === "week"
+      ? windows.weekTo
+      : period === "month"
+        ? windows.monthTo
+        : windows.yearTo;
+  const fromLabel = formatRevenueRangeDate(from);
+  const toTime = new Date(to).getTime();
+  if (!Number.isFinite(toTime)) {
+    return `${fromLabel} 起（北京时间）`;
+  }
+  const toLabel = formatRevenueRangeDate(new Date(toTime - 1).toISOString());
+  return fromLabel === toLabel
+    ? `${fromLabel}（北京时间）`
+    : `${fromLabel} - ${toLabel}（北京时间）`;
+}
+
+function formatRevenueUpdatedAt(value: string | null): string {
+  if (!value) {
+    return "暂无收入数据";
+  }
+  const updatedAt = new Date(value);
+  if (Number.isNaN(updatedAt.getTime())) {
+    return "最近更新时间未知";
+  }
+  return `最近数据更新于 ${REVENUE_UPDATED_FORMATTER.format(updatedAt)}（北京时间）`;
 }
 
 function FanTrendChart({ buckets }: { buckets: FanBucket[] }) {
@@ -337,6 +414,22 @@ export default function CreatorsView({
   const fanRefreshSeq = useRef(0);
   const fanTargetIdRef = useRef<number | null>(null);
   const fanRefreshingRef = useRef(false);
+  const [revenueTarget, setRevenueTarget] = useState<Pick<Streamer, "id" | "name" | "avatarUrl"> | null>(null);
+  const [revenueView, setRevenueView] = useState<"detail" | "ranking">("detail");
+  const [revenueTimePanelOpen, setRevenueTimePanelOpen] = useState(true);
+  const [revenuePeriod, setRevenuePeriod] = useState<RevenuePeriod>("day");
+  const [revenueRangeSelection, setRevenueRangeSelection] = useState<RevenueRangeSelection>(
+    () => defaultRevenueRangeSelection(),
+  );
+  const [revenueWindows, setRevenueWindows] = useState<RevenueWindows>(() => chinaRevenueWindows());
+  const [revenueSummaries, setRevenueSummaries] = useState<LiveRevenueSummary[]>([]);
+  const [revenueLoading, setRevenueLoading] = useState(false);
+  const [revenueError, setRevenueError] = useState<string | null>(null);
+  const revenueRequestSeq = useRef(0);
+  const revenueLoadSeq = useRef(0);
+  const revenueTargetIdRef = useRef<number | null>(null);
+  const revenueTimeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const revenueRankingButtonRef = useRef<HTMLButtonElement | null>(null);
   const [reorderBusy, setReorderBusy] = useState(false);
   const reorderBusyRef = useRef(false);
   const [draggingId, setDraggingId] = useState<number | null>(null);
@@ -433,13 +526,31 @@ export default function CreatorsView({
     ),
     [fanGranularity, fanHistory],
   );
-  const fanLatest = fanBuckets.at(-1)?.fans
+  // Older Android System WebView releases may not implement Array.prototype.at.
+  // Use indexed access so opening the creators page remains compatible.
+  const fanLatest = fanBuckets[fanBuckets.length - 1]?.fans
     ?? fanHistory?.currentFans
     ?? fanTarget?.fans
     ?? null;
   const fanPeriodChange = fanBuckets.length > 1
     ? fanBuckets[fanBuckets.length - 1].fans - fanBuckets[0].fans
     : null;
+
+  const revenueTargetSummary = useMemo(
+    () => revenueTarget
+      ? revenueSummaries.find((summary) => summary.streamerId === revenueTarget.id) ?? null
+      : null,
+    [revenueSummaries, revenueTarget],
+  );
+  const revenueRanking = useMemo(
+    () => [...revenueSummaries].sort((left, right) => {
+      const delta = revenueAmount(right, revenuePeriod) - revenueAmount(left, revenuePeriod);
+      return delta !== 0
+        ? delta
+        : left.streamerName.localeCompare(right.streamerName, "zh-CN");
+    }),
+    [revenuePeriod, revenueSummaries],
+  );
 
   function cancelSearchTimer() {
     if (searchTimerRef.current) {
@@ -1147,6 +1258,113 @@ export default function CreatorsView({
     setFanRefreshing(false);
   }
 
+  async function loadRevenueSummaries(
+    streamer: Pick<Streamer, "id">,
+    windows: RevenueWindows = chinaRevenueWindows(new Date(), revenueRangeSelection),
+  ) {
+    const targetVersion = revenueRequestSeq.current;
+    const requestId = ++revenueLoadSeq.current;
+    setRevenueWindows(windows);
+    setRevenueLoading(true);
+    setRevenueError(null);
+    try {
+      const summaries = await actions.revenueSummaries(windows);
+      const visibleIds = new Set(subscriptions.map((item) => item.id));
+      if (
+        revenueRequestSeq.current !== targetVersion
+        || revenueLoadSeq.current !== requestId
+        || revenueTargetIdRef.current !== streamer.id
+      ) {
+        return;
+      }
+      setRevenueSummaries(summaries.filter((summary) => visibleIds.has(summary.streamerId)));
+      setRevenueError(null);
+    } catch (error) {
+      if (
+        revenueRequestSeq.current === targetVersion
+        && revenueLoadSeq.current === requestId
+        && revenueTargetIdRef.current === streamer.id
+      ) {
+        const message = explainError(error);
+        setRevenueError(message);
+        onError(message);
+      }
+    } finally {
+      if (
+        revenueRequestSeq.current === targetVersion
+        && revenueLoadSeq.current === requestId
+        && revenueTargetIdRef.current === streamer.id
+      ) {
+        setRevenueLoading(false);
+      }
+    }
+  }
+
+  function updateRevenueRange(update: Partial<RevenueRangeSelection>) {
+    if (!revenueTarget) {
+      return;
+    }
+    const next = { ...revenueRangeSelection, ...update };
+    if (!next.dayDate || !next.weekDate || !next.month) {
+      return;
+    }
+    let windows: RevenueWindows;
+    try {
+      windows = chinaRevenueWindows(new Date(), next);
+    } catch (error) {
+      const message = explainError(error);
+      setRevenueError(message);
+      return;
+    }
+    setRevenueRangeSelection(next);
+    void loadRevenueSummaries(revenueTarget, windows);
+  }
+
+  function openRevenueStats(streamer: Streamer) {
+    revenueRequestSeq.current += 1;
+    revenueTargetIdRef.current = streamer.id;
+    const selection = defaultRevenueRangeSelection();
+    setRevenueTarget(streamer);
+    setRevenueView("detail");
+    setRevenueTimePanelOpen(true);
+    setRevenuePeriod("day");
+    setRevenueRangeSelection(selection);
+    setRevenueSummaries([]);
+    setRevenueError(null);
+    setRevenueLoading(false);
+    void loadRevenueSummaries(streamer, chinaRevenueWindows(new Date(), selection));
+  }
+
+  function closeRevenueTimePanel() {
+    setRevenueTimePanelOpen(false);
+    window.requestAnimationFrame(() => revenueTimeTriggerRef.current?.focus());
+  }
+
+  function showRankedStreamerRevenue(summary: LiveRevenueSummary) {
+    revenueTargetIdRef.current = summary.streamerId;
+    setRevenueTarget({
+      id: summary.streamerId,
+      name: summary.streamerName,
+      avatarUrl: summary.avatarUrl,
+    });
+    setRevenueView("detail");
+    window.requestAnimationFrame(() => revenueRankingButtonRef.current?.focus());
+  }
+
+  function closeRevenueStats() {
+    revenueRequestSeq.current += 1;
+    revenueLoadSeq.current += 1;
+    revenueTargetIdRef.current = null;
+    setRevenueTarget(null);
+    setRevenueView("detail");
+    setRevenuePeriod("day");
+    setRevenueRangeSelection(defaultRevenueRangeSelection());
+    setRevenueWindows(chinaRevenueWindows());
+    setRevenueSummaries([]);
+    setRevenueError(null);
+    setRevenueLoading(false);
+  }
+
   async function refreshFertility() {
     if (fertilityRefreshingRef.current) {
       return;
@@ -1496,6 +1714,16 @@ export default function CreatorsView({
                   <em>查看趋势</em>
                 </button>
                 <button
+                  type="button"
+                  className="creator-revenue-button"
+                  title={`查看 ${streamer.name} 的收入统计`}
+                  aria-label={`查看 ${streamer.name} 的收入统计`}
+                  onClick={() => openRevenueStats(streamer)}
+                >
+                  <CircleDollarSign size={14} />
+                  <strong>收入</strong>
+                </button>
+                <button
                   className={`icon-button live-room ${streamer.isLive ? "is-live" : ""}`}
                   title={streamer.liveUrl || streamer.roomId
                     ? `进入 ${streamer.name} 的直播间`
@@ -1530,6 +1758,377 @@ export default function CreatorsView({
           ))}
         </div>
       )}
+
+      {revenueTarget ? (
+        <Modal
+          title={revenueView === "ranking" ? "主播收入排行榜" : (
+            <span className="revenue-dialog-title">
+              <Avatar url={revenueTarget.avatarUrl} name={revenueTarget.name} size="md" />
+              <strong>{revenueTarget.name}</strong>
+            </span>
+          )}
+          ariaLabel={revenueView === "ranking" ? "主播收入排行榜" : `收入统计 · ${revenueTarget.name}`}
+          headerAction={revenueView === "ranking" ? (
+            <div className="revenue-ranking-controls">
+              <button
+                ref={revenueTimeTriggerRef}
+                type="button"
+                className={`revenue-time-trigger${revenueTimePanelOpen ? " is-open" : ""}`}
+                aria-label={revenueTimePanelOpen ? "收起时间调整卡片" : "展开时间调整卡片"}
+                aria-expanded={revenueTimePanelOpen}
+                aria-controls="revenue-time-panel"
+                title={revenueTimePanelOpen ? "收起时间调整" : "展开时间调整"}
+                onClick={() => setRevenueTimePanelOpen((open) => !open)}
+              >
+                <CalendarClock size={15} />
+              </button>
+              <div className="fan-segmented revenue-period-switch" role="group" aria-label="排行榜收入周期">
+                {REVENUE_PERIODS.map((period) => (
+                  <button
+                    type="button"
+                    key={period.key}
+                    className={revenuePeriod === period.key ? "active" : ""}
+                    aria-pressed={revenuePeriod === period.key}
+                    onClick={() => setRevenuePeriod(period.key)}
+                  >
+                    {period.tableLabel}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          onClose={closeRevenueStats}
+          wide
+          className={`revenue-dialog${revenueView === "ranking" ? " revenue-ranking-dialog" : ""}`}
+          footer={revenueView === "ranking" ? (
+            <button className="button secondary" onClick={() => setRevenueView("detail")}>
+              <ArrowLeft size={15} />返回收入详情
+            </button>
+          ) : (
+            <button
+              ref={revenueRankingButtonRef}
+              className="button primary"
+              onClick={() => setRevenueView("ranking")}
+              disabled={revenueLoading || revenueError !== null || revenueSummaries.length === 0}
+            >
+              <Trophy size={15} />查看排行榜
+            </button>
+          )}
+        >
+          <div className={`revenue-modal${revenueView === "ranking" ? " revenue-ranking-layout" : ""}${revenueView === "ranking" && !revenueTimePanelOpen ? " is-time-panel-collapsed" : ""}`}>
+            {revenueView === "ranking" ? (
+              <>
+                <main className="revenue-ranking-main">
+                  {revenueError ? (
+                    <ErrorBanner
+                      message={revenueError}
+                      onRetry={() => void loadRevenueSummaries(revenueTarget)}
+                    />
+                  ) : revenueLoading ? (
+                    <div className="revenue-loading" role="status">
+                      <LoaderCircle className="spin" size={20} />
+                      正在汇总主播收入…
+                    </div>
+                  ) : revenueRanking.length === 0 ? (
+                    <div className="revenue-empty">
+                      <Trophy size={22} />
+                      <strong>还没有可对比的主播</strong>
+                      <span>请先将主播加入主播库，再打开收入排行榜。</span>
+                    </div>
+                  ) : (
+                    <div className="revenue-ranking-scroll">
+                      <table className="revenue-ranking-table" aria-label="主播收入排行榜">
+                        <thead>
+                          <tr>
+                            <th scope="col">排名</th>
+                            <th scope="col">主播</th>
+                            {REVENUE_PERIODS.map((period) => (
+                              <th
+                                scope="col"
+                                key={period.key}
+                                className={revenuePeriod === period.key ? "is-active" : ""}
+                              >
+                                {period.tableLabel}收入
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {revenueRanking.map((summary, index) => {
+                            const current = summary.streamerId === revenueTarget.id;
+                            return (
+                              <tr key={summary.streamerId} className={current ? "is-current" : ""}>
+                                <td>
+                                  <span className={`revenue-rank ${index < 3 ? "is-top" : ""}`}>
+                                    {index + 1}
+                                  </span>
+                                </td>
+                                <td>
+                                  <button
+                                    type="button"
+                                    className="revenue-ranking-streamer"
+                                    aria-label={`查看 ${summary.streamerName} 的收入详情`}
+                                    onClick={() => showRankedStreamerRevenue(summary)}
+                                  >
+                                    <Avatar url={summary.avatarUrl} name={summary.streamerName} size="sm" />
+                                    <strong>{summary.streamerName}</strong>
+                                    {current ? <em>当前</em> : null}
+                                  </button>
+                                </td>
+                                {REVENUE_PERIODS.map((period) => (
+                                  <td
+                                    key={period.key}
+                                    className={revenuePeriod === period.key ? "is-active" : ""}
+                                  >
+                                    {formatRevenue(revenueAmount(summary, period.key))}
+                                  </td>
+                                ))}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </main>
+
+                <aside
+                  id="revenue-time-panel"
+                  className="revenue-time-panel"
+                  aria-label="时间调整"
+                  aria-hidden={!revenueTimePanelOpen}
+                  inert={!revenueTimePanelOpen}
+                >
+                  <div className="revenue-time-panel-head">
+                    <span className="revenue-time-panel-icon"><CalendarClock size={16} /></span>
+                    <div>
+                      <strong>时间调整</strong>
+                      <span>北京时间 · 修改后自动更新</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="revenue-time-panel-close"
+                      aria-label="关闭时间调整卡片"
+                      title="关闭时间调整"
+                      onClick={closeRevenueTimePanel}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <div className="revenue-time-panel-list">
+                    <section className="revenue-time-row">
+                      <div className="revenue-time-row-head">
+                        <strong>单日</strong>
+                        <em>{formatRevenueWindowHint("day", revenueWindows)}</em>
+                      </div>
+                      <label className="revenue-range-field">
+                        <span>选择日期</span>
+                        <input
+                          type="date"
+                          max={chinaDateKey()}
+                          value={revenueRangeSelection.dayDate}
+                          aria-label="选择单日收入日期"
+                          onChange={(event) => updateRevenueRange({ dayDate: event.target.value })}
+                        />
+                      </label>
+                    </section>
+
+                    <section className="revenue-time-row">
+                      <div className="revenue-time-row-head">
+                        <strong>周</strong>
+                        <em>{formatRevenueWindowHint("week", revenueWindows)}</em>
+                      </div>
+                      <div className="revenue-range-modes" role="group" aria-label="周收入统计方式">
+                        <button
+                          type="button"
+                          className={revenueRangeSelection.weekMode === "calendar" ? "active" : ""}
+                          aria-pressed={revenueRangeSelection.weekMode === "calendar"}
+                          onClick={() => updateRevenueRange({ weekMode: "calendar" })}
+                        >自然周</button>
+                        <button
+                          type="button"
+                          className={revenueRangeSelection.weekMode === "recent7" ? "active" : ""}
+                          aria-pressed={revenueRangeSelection.weekMode === "recent7"}
+                          onClick={() => updateRevenueRange({ weekMode: "recent7" })}
+                        >最近 7 天</button>
+                      </div>
+                      {revenueRangeSelection.weekMode === "calendar" ? (
+                        <label className="revenue-range-field">
+                          <span>选择周内任意一天</span>
+                          <input
+                            type="date"
+                            max={chinaDateKey()}
+                            value={revenueRangeSelection.weekDate}
+                            aria-label="选择周收入所属自然周"
+                            onChange={(event) => updateRevenueRange({ weekDate: event.target.value })}
+                          />
+                        </label>
+                      ) : null}
+                    </section>
+
+                    <section className="revenue-time-row">
+                      <div className="revenue-time-row-head">
+                        <strong>月</strong>
+                        <em>{formatRevenueWindowHint("month", revenueWindows)}</em>
+                      </div>
+                      <div className="revenue-range-modes" role="group" aria-label="月收入统计方式">
+                        <button
+                          type="button"
+                          className={revenueRangeSelection.monthMode === "calendar" ? "active" : ""}
+                          aria-pressed={revenueRangeSelection.monthMode === "calendar"}
+                          onClick={() => updateRevenueRange({ monthMode: "calendar" })}
+                        >自然月</button>
+                        <button
+                          type="button"
+                          className={revenueRangeSelection.monthMode === "recent31" ? "active" : ""}
+                          aria-pressed={revenueRangeSelection.monthMode === "recent31"}
+                          onClick={() => updateRevenueRange({ monthMode: "recent31" })}
+                        >最近 31 天</button>
+                      </div>
+                      {revenueRangeSelection.monthMode === "calendar" ? (
+                        <label className="revenue-range-field">
+                          <span>选择月份</span>
+                          <input
+                            type="month"
+                            max={chinaMonthKey()}
+                            value={revenueRangeSelection.month}
+                            aria-label="选择月收入月份"
+                            onChange={(event) => updateRevenueRange({ month: event.target.value })}
+                          />
+                        </label>
+                      ) : null}
+                    </section>
+
+                    <section className="revenue-time-row is-static">
+                      <div className="revenue-time-row-head">
+                        <strong>年</strong>
+                        <em>{formatRevenueWindowHint("year", revenueWindows)}</em>
+                      </div>
+                      <span className="revenue-time-static">当前自然年，无需调整</span>
+                    </section>
+                  </div>
+                  {revenueLoading ? (
+                    <div className="revenue-time-loading" role="status">
+                      <LoaderCircle className="spin" size={13} />正在更新…
+                    </div>
+                  ) : null}
+                </aside>
+
+              </>
+            ) : (
+              <>
+                <div className="revenue-basis-note">
+                  <CircleDollarSign size={15} />
+                  <span>直播场次收入按开播时间汇总，未开播时收到的流水按事件时间汇总。金额根据已采集的 B 站流水估算。</span>
+                </div>
+                {revenueError ? (
+                  <ErrorBanner
+                    message={revenueError}
+                    onRetry={() => void loadRevenueSummaries(revenueTarget)}
+                  />
+                ) : (
+                  <>
+                    <div className="revenue-stat-grid">
+                      {REVENUE_PERIODS.map((period) => {
+                        const cents = revenueTargetSummary
+                          ? revenueAmount(revenueTargetSummary, period.key)
+                          : 0;
+                        return (
+                          <article className="revenue-stat-card" key={period.key}>
+                            <span>{period.label}</span>
+                            <strong>{formatRevenue(cents)}</strong>
+                            {period.key === "day" ? (
+                              <label className="revenue-range-field">
+                                <span>选择日期</span>
+                                <input
+                                  type="date"
+                                  max={chinaDateKey()}
+                                  value={revenueRangeSelection.dayDate}
+                                  aria-label="选择单日收入日期"
+                                  onChange={(event) => updateRevenueRange({ dayDate: event.target.value })}
+                                />
+                              </label>
+                            ) : null}
+                            {period.key === "week" ? (
+                              <div className="revenue-range-controls">
+                                <div className="revenue-range-modes" role="group" aria-label="周收入统计方式">
+                                  <button
+                                    type="button"
+                                    className={revenueRangeSelection.weekMode === "calendar" ? "active" : ""}
+                                    aria-pressed={revenueRangeSelection.weekMode === "calendar"}
+                                    onClick={() => updateRevenueRange({ weekMode: "calendar" })}
+                                  >自然周</button>
+                                  <button
+                                    type="button"
+                                    className={revenueRangeSelection.weekMode === "recent7" ? "active" : ""}
+                                    aria-pressed={revenueRangeSelection.weekMode === "recent7"}
+                                    onClick={() => updateRevenueRange({ weekMode: "recent7" })}
+                                  >最近 7 天</button>
+                                </div>
+                                {revenueRangeSelection.weekMode === "calendar" ? (
+                                  <label className="revenue-range-field">
+                                    <span>选择周内任意一天</span>
+                                    <input
+                                      type="date"
+                                      max={chinaDateKey()}
+                                      value={revenueRangeSelection.weekDate}
+                                      aria-label="选择周收入所属自然周"
+                                      onChange={(event) => updateRevenueRange({ weekDate: event.target.value })}
+                                    />
+                                  </label>
+                                ) : null}
+                              </div>
+                            ) : null}
+                            {period.key === "month" ? (
+                              <div className="revenue-range-controls">
+                                <div className="revenue-range-modes" role="group" aria-label="月收入统计方式">
+                                  <button
+                                    type="button"
+                                    className={revenueRangeSelection.monthMode === "calendar" ? "active" : ""}
+                                    aria-pressed={revenueRangeSelection.monthMode === "calendar"}
+                                    onClick={() => updateRevenueRange({ monthMode: "calendar" })}
+                                  >自然月</button>
+                                  <button
+                                    type="button"
+                                    className={revenueRangeSelection.monthMode === "recent31" ? "active" : ""}
+                                    aria-pressed={revenueRangeSelection.monthMode === "recent31"}
+                                    onClick={() => updateRevenueRange({ monthMode: "recent31" })}
+                                  >最近 31 天</button>
+                                </div>
+                                {revenueRangeSelection.monthMode === "calendar" ? (
+                                  <label className="revenue-range-field">
+                                    <span>选择月份</span>
+                                    <input
+                                      type="month"
+                                      max={chinaMonthKey()}
+                                      value={revenueRangeSelection.month}
+                                      aria-label="选择月收入月份"
+                                      onChange={(event) => updateRevenueRange({ month: event.target.value })}
+                                    />
+                                  </label>
+                                ) : null}
+                              </div>
+                            ) : null}
+                            <em>{formatRevenueWindowHint(period.key, revenueWindows)}</em>
+                          </article>
+                        );
+                      })}
+                    </div>
+                    {revenueLoading ? (
+                      <div className="revenue-inline-loading" role="status">
+                        <LoaderCircle className="spin" size={15} />正在更新所选区间…
+                      </div>
+                    ) : null}
+                    <p className="revenue-updated">
+                      {formatRevenueUpdatedAt(revenueTargetSummary?.lastUpdatedAt ?? null)}
+                    </p>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        </Modal>
+      ) : null}
 
       {fanTarget ? (
         <Modal title={`粉丝变化 · ${fanTarget.name}`} onClose={closeFanHistory} wide>

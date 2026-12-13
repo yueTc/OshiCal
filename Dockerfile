@@ -3,9 +3,10 @@ FROM node:24-bookworm AS web
 WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci
-COPY tsconfig*.json vite.config.ts index.html ./
+COPY tsconfig*.json vite.config.ts vite.web.config.ts index.html web.html ./
 COPY src ./src
-RUN npm run build:web
+# 构建多用户网页端（web.html → dist-web）。桌面端 bundle 由 Tauri 流水线单独产出，不进服务端镜像。
+RUN npm run build:webapp
 
 FROM rust:1.99-bookworm AS rust
 
@@ -28,7 +29,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=rust /tmp/oshical-server /usr/local/bin/oshical-server
-COPY --from=web /src/dist /app/dist
+COPY --from=web /src/dist-web /app/dist
 ENV OSHICAL_BIND=0.0.0.0:8787
 ENV OSHICAL_DB_PATH=/app/data/oshical.db
 ENV OSHICAL_WEB_DIR=/app/dist

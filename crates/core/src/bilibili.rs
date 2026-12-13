@@ -69,6 +69,12 @@ pub struct QrLoginPoll {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct FetchedDynamic {
+    pub post: DynamicPost,
+    pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
 struct SessionCookies {
     buvid3: String,
     buvid4: String,
@@ -841,6 +847,19 @@ impl BilibiliClient {
     }
 
     pub async fn fetch_dynamics(&self, mid: &str, limit: usize) -> AppResult<Vec<DynamicPost>> {
+        Ok(self
+            .fetch_dynamics_with_times(mid, limit)
+            .await?
+            .into_iter()
+            .map(|item| item.post)
+            .collect())
+    }
+
+    pub(crate) async fn fetch_dynamics_with_times(
+        &self,
+        mid: &str,
+        limit: usize,
+    ) -> AppResult<Vec<FetchedDynamic>> {
         validate_mid(mid)?;
         let limit = limit.clamp(1, 40);
         let mut posts = Vec::new();
@@ -854,6 +873,8 @@ impl BilibiliClient {
             let value = self
                 .get_signed("/x/polymer/web-dynamic/v1/feed/space", params)
                 .await?;
+            // 每页预约的相对日期以这一页的读取时间为准，翻页或后续识别可能跨零点。
+            let fetched_at = Utc::now();
             let data = value.get("data").ok_or_else(|| AppError::External {
                 code: "BILI_DYNAMIC".to_owned(),
                 message: "动态列表为空".to_owned(),
@@ -868,7 +889,7 @@ impl BilibiliClient {
             }
             for item in items {
                 if let Some(post) = parse_dynamic_item(&item) {
-                    posts.push(post);
+                    posts.push(FetchedDynamic { post, fetched_at });
                     if posts.len() >= limit {
                         return Ok(posts);
                     }

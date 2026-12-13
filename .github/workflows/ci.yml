@@ -44,6 +44,16 @@ jobs:
       - name: Frontend typecheck
         run: npx tsc -b --pretty false
 
+      # 网页端存储层的 SQL 与建表脚本一致性（纯源码检查，不编译）。
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Web schema lint
+        if: ${{ !cancelled() }}
+        run: python scripts/web_schema_lint.py
+
       - name: Rust format and lint
         if: ${{ !cancelled() }}
         run: cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings
@@ -70,3 +80,9 @@ jobs:
       - name: Frontend production build
         if: ${{ !cancelled() }}
         run: npm run build:web
+
+      # 多用户网页端是独立入口（web.html → dist-web/），单独构建一次，
+      # 避免它只在部署时才发现编译不过。
+      - name: Web app production build
+        if: ${{ !cancelled() }}
+        run: npm run build:webapp

@@ -476,6 +476,63 @@ pub struct LiveSession {
     pub revision: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveRevenueSummary {
+    pub streamer_id: i64,
+    pub streamer_name: String,
+    pub avatar_url: String,
+    pub day_cents: i64,
+    pub week_cents: i64,
+    pub month_cents: i64,
+    pub year_cents: i64,
+    pub last_updated_at: Option<DateTime<Utc>>,
+}
+
+/// 单个收入周期的半开时间区间 [from, to)。
+#[derive(Debug, Clone, Copy)]
+pub struct RevenueWindow {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+}
+
+impl RevenueWindow {
+    pub fn contains(self, value: DateTime<Utc>) -> bool {
+        self.from <= value && value < self.to
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RevenueWindows {
+    pub day: RevenueWindow,
+    pub week: RevenueWindow,
+    pub month: RevenueWindow,
+    pub year: RevenueWindow,
+}
+
+impl RevenueWindows {
+    pub fn is_valid(self) -> bool {
+        [self.day, self.week, self.month, self.year]
+            .into_iter()
+            .all(|window| window.from < window.to)
+    }
+
+    pub fn join_bounds(self) -> (DateTime<Utc>, DateTime<Utc>) {
+        let windows = [self.day, self.week, self.month, self.year];
+        let from = windows
+            .iter()
+            .map(|window| window.from)
+            .min()
+            .expect("revenue windows are non-empty");
+        let to = windows
+            .iter()
+            .map(|window| window.to)
+            .max()
+            .expect("revenue windows are non-empty");
+        (from, to)
+    }
+}
+
 pub fn default_segment_count() -> u64 {
     1
 }

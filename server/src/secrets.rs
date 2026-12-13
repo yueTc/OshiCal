@@ -54,7 +54,23 @@ impl SecretVault {
         Self { key }
     }
 
-    fn encrypt_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<String, AppError> {
+    /// 由主密钥派生一把用途隔离的子密钥。
+    ///
+    /// 会话令牌、验证码、审计哈希链各自用不同的 `personalization`，这样一处泄漏
+    /// 不会顺带击穿另外两处；派生只依赖主密钥，换主密钥等于让全部会话与审计链失效。
+    pub fn derive_material(&self, personalization: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"oshical:server-secret:derive:v1");
+        hasher.update(self.key);
+        hasher.update([0_u8]);
+        hasher.update(personalization);
+        let digest = hasher.finalize();
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    pub(crate) fn encrypt_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<String, AppError> {
         let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|error| AppError::External {
             code: "SECRET_VAULT".to_owned(),
             message: format!("初始化密钥加密器失败: {error}"),
@@ -79,7 +95,7 @@ impl SecretVault {
         Ok(BASE64.encode(encoded))
     }
 
-    fn decrypt_with_aad(&self, encoded: &str, aad: &[u8]) -> Result<String, AppError> {
+    pub(crate) fn decrypt_with_aad(&self, encoded: &str, aad: &[u8]) -> Result<String, AppError> {
         let bytes = BASE64.decode(encoded).map_err(|_| AppError::External {
             code: "SECRET_VAULT".to_owned(),
             message: "服务端密钥密文格式无效".to_owned(),

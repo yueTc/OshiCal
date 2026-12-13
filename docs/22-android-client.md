@@ -1,7 +1,7 @@
 # Android 客户端（服务器模式）
 
 > 文档状态：阶段性落地——源码改造完成，APK 由 CI 构建，尚未实测
-> 编写日期：2026-11-07
+> 编写日期：2026-11-07（2026-11-19 更新 APK 体积方案）
 > 适用范围：Android 客户端。iOS 共用同一套条件编译，但本轮不做 iOS 构建与验证
 > 关联文件：`.github/workflows/android.yml`、`docs/07-known-issues.md`「安卓端（未实测）」
 
@@ -43,12 +43,14 @@ Android 端的存在理由只有一条：**在手机上查看服务端已经算�
 | `.gitignore` | 整体忽略 `src-tauri/gen/` | 收窄为 `src-tauri/gen/schemas/`，让 CI 生成的 `gen/android` 工程壳可以提交 | 源码已改 |
 | 前端单测 | 无平台判定测试 | 新增 `scripts/platform.test.ts`，随 `npm run test:web` 覆盖 `detectMobileShell` / `resolveDesktopShell` | 源码已改 |
 
-本轮已完成（2026-11-07）：
+本轮已完成（2026-11-07，2026-11-19 更新体积方案）：
 
 - `src-tauri/gen/android` 工程壳已由 CI 生成并提交（构建产物 `jniLibs`、`build`、`.gradle` 与签名材料都用 `.gitignore` 隔离）。
 - `app/build.gradle.kts` 已接通 `key.properties` 签名（v1 + v2），签名材料缺失时由工作流生成临时密钥。
-- CI 产出 universal release APK 并下载留档：`release/android/OshiCal-0.3.6-universal-release.apk`（110.4 MiB，v1 + v2 签名，可直接侧载）；首发那次（run 42388048567）的未签名包留档为 `OshiCal-0.3.6-universal-unsigned.apk`。
-- 两次构建覆盖 4 个 ABI：`arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`。
+- 历史 universal release APK 已留档：`release/android/OshiCal-0.3.6-universal-release.apk`（110.4 MiB，v1 + v2 签名，可直接侧载）；首发那次（run 42388048567）的未签名包留档为 `OshiCal-0.3.6-universal-unsigned.apk`。
+- 旧包覆盖 4 个 ABI：`arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`，其中四个未裁剪的 Rust 原生库合计约 108.8 MiB，是体积主体。
+- 2026-11-19 起，发布构建只覆盖 `arm64-v8a` 与 `armeabi-v7a`，使用 `--split-per-abi`，并设置 `CARGO_PROFILE_RELEASE_STRIP=symbols`；CI 会校验每个包只包含一个真机 ABI、体积不超过 40 MiB 且不含 `.symtab` / `.strtab`。
+- 根据旧 universal 包估算，拆分并裁剪符号后的 arm64 包约 21.2 MiB、armv7 包约 15.4 MiB；实际大小以新一轮 CI artifact 为准。
 
 尚未做的：
 
@@ -95,13 +97,14 @@ npx tauri android init
 3. 安装 JDK 17（temurin）
 4. 准备 Android SDK 与 NDK：直接用 `ubuntu-latest` 预装的 SDK（`ANDROID_HOME=/usr/local/lib/android/sdk`），用 `sdkmanager` 装 `platform-tools`、`platforms;android-35`、`build-tools;35.0.0` 与 NDK
 5. 把 `ANDROID_HOME` / `ANDROID_SDK_ROOT` / `NDK_HOME` / `ANDROID_NDK_HOME` 写入 `$GITHUB_ENV`
-6. 安装 Rust stable 与三个 Android 目标
+6. 安装 Rust stable 与两个真机 Android 目标：`aarch64-linux-android`、`armv7-linux-androideabi`
 7. Rust 缓存（`Swatinem/rust-cache`，`workspaces: ". -> target"`，`cache-on-failure`）
 8. `npm ci`
 9. 检查 `src-tauri/gen/android`（已入库则跳过；只有目录被删时才 `npx tauri android init --ci`）
 10. 写签名材料：有 `ANDROID_KEY_BASE64` 用发布密钥，没有则用 `keytool` 现场生成临时密钥
-11. `npx tauri android build --apk`
-12. 上传 `src-tauri/gen/android/app/build/outputs/apk/**/*.apk`（artifact 名 `oshical-android-apk`）
+11. 构建两个拆分 APK：`npx tauri android build --apk --target aarch64 armv7 --split-per-abi`；作业级 `CARGO_PROFILE_RELEASE_STRIP=symbols` 会裁剪 Rust 原生库符号
+12. 校验恰好两个 APK、每个只含一个真机 ABI、单个不超过 40 MiB，并用 NDK `llvm-readelf` 确认 `.symtab` / `.strtab` 已被移除
+13. 上传 `src-tauri/gen/android/app/build/outputs/apk/**/*.apk`（artifact 名 `oshical-android-apk`）
 
 触发方式：`workflow_dispatch` 手动运行，或推送 `android-v*` 标签。与 `desktop-v*`、`server-v*` 互不影响。
 
@@ -121,11 +124,10 @@ npx tauri android init
 
 | Rust target | Android ABI | 用途 |
 | --- | --- | --- |
-| `aarch64-linux-android` | `arm64-v8a` | 绝大多数真机 |
+| `aarch64-linux-android` | `arm64-v8a` | 绝大多数真机；推荐下载 |
 | `armv7-linux-androideabi` | `armeabi-v7a` | 32 位旧机型 |
-| `x86_64-linux-android` | `x86_64` | 模拟器；x86_64 真机极少 |
 
-三个目标都在工作流的 `dtolnay/rust-toolchain` 步骤里一次性装好。`tauri android build` 默认构建全部已安装目标；只想要真机包时可后续用 `--target aarch64` 收窄。
+发布流水线只安装并构建上述两个真机目标，再用 `--split-per-abi` 生成两个独立 APK。`x86` / `x86_64` 只用于模拟器，不进入用户发布包；需要时可在外部构建环境另开手动构建，不改变 release 产物。
 
 ### 4.5 签名
 
@@ -207,7 +209,7 @@ CI 产出 APK 之后逐项过；任何一项没过就不要对外说「安卓端
 | Keystore 加密 `secrets.json` | 明文口令文件降级为受系统密钥保护的密文 | 需要引入 Android Keystore 桥接（Rust 侧或 Kotlin 侧），并处理备份/换机解密失败 |
 | FCM 推送 | 应用不在前台也能收开播通知 | 需要 Firebase 项目、服务端接入 FCM、国内网络可用性另说 |
 | AAB 上架 | 商店分发、审核、自动更新 | 需要商店账号、AAB 构建、商店签名与合规材料 |
-| 只构建 arm64 | CI 时间与 artifact 体积减半 | 模拟器与 32 位旧机装不上 |
+| 进一步只构建 arm64 | 用户只需一个约 21 MiB 的包，CI 与 artifact 再减半 | 32 位旧机无法安装；当前仍保留 armv7 兼容包 |
 | 工程壳入库 + 签名配置 | 构建可复现，签名链路闭环 | 已完成：`gen/android` 入库，`signingConfigs` 读 `key.properties` |
 
 ---

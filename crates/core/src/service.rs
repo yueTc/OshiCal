@@ -7,7 +7,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::bilibili::{BilibiliClient, QrLoginPoll, QrLoginStart};
+use crate::bilibili::{BilibiliClient, FetchedDynamic, QrLoginPoll, QrLoginStart};
 use crate::error::{AppError, AppResult};
 use crate::fertility::{
     parse_fertility_payload, FertilityClient, FertilityResponse, FERTILITY_CACHE_TTL_HOURS,
@@ -19,8 +19,9 @@ use crate::llm::{
 };
 use crate::models::{
     AddSubscription, DynamicPost, FanHistory, FanRefreshReport, FertilitySnapshot, FertilityStatus,
-    LiveStatus, NewSchedule, NewWeeklyScheduleRule, RefreshProgress, RefreshReport, Schedule,
-    Streamer, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
+    LiveRevenueSummary, LiveStatus, NewSchedule, NewWeeklyScheduleRule, RefreshProgress,
+    RefreshReport, RevenueWindows, Schedule, Streamer, UpdateSchedule, UpdateSubscription,
+    UpdateWeeklyScheduleRule, WeeklyScheduleRule,
 };
 use crate::network::{test_google, ProxyTestReport};
 use crate::schedule::{parse_reserve_schedule, parse_text_schedule, ParsedSchedule};
@@ -362,7 +363,7 @@ impl AppService {
         {
             input.avatar_url = Some(avatar);
         }
-        self.store.add_subscription(&input).await
+        self.store.add_streamer_subscription(&input).await
     }
 
     pub async fn add_linked_account(
@@ -385,7 +386,9 @@ impl AppService {
         id: i64,
         update: &UpdateSubscription,
     ) -> AppResult<Streamer> {
-        let updated = self.store.update_subscription(id, update).await?;
+        let lock = self.live_check_lock(id).await;
+        let _guard = lock.lock().await;
+        let updated = self.store.update_streamer_subscription(id, update).await?;
         if update.live_stats_enabled == Some(false) {
             self.live_stats.stop(id, Utc::now()).await;
         }
@@ -397,6 +400,8 @@ impl AppService {
     }
 
     pub async fn delete_subscription(&self, id: i64) -> AppResult<()> {
+        let lock = self.live_check_lock(id).await;
+        let _guard = lock.lock().await;
         self.live_stats.stop(id, Utc::now()).await;
         self.store.delete_subscription(id).await?;
         if let Err(error) = self
@@ -612,6 +617,19 @@ impl AppService {
         limit: i64,
     ) -> AppResult<Vec<crate::models::LiveSession>> {
         self.store.list_live_sessions(streamer_id, limit).await
+    }
+
+    pub async fn list_live_revenue_summaries(
+        &self,
+        windows: RevenueWindows,
+        streamer_id: Option<i64>,
+    ) -> AppResult<Vec<LiveRevenueSummary>> {
+        if !windows.is_valid() {
+            return Err(AppError::validation("收入统计区间的起点必须早于终点"));
+        }
+        self.store
+            .list_live_revenue_summaries(windows, streamer_id)
+            .await
     }
 
     pub async fn live_session_for_schedule(
@@ -934,7 +952,13 @@ impl AppService {
         for (index, streamer) in streamers.iter().enumerate() {
             let streamer_lock = self.live_check_lock(streamer.id).await;
             let _streamer_guard = streamer_lock.lock().await;
-            let stats_enabled = live_stats_enabled && streamer.live_stats_enabled;
+            let Some((room_id, streamer_stats_enabled)) =
+                self.store.live_collection_settings(streamer.id).await?
+            else {
+                self.live_stats.stop(streamer.id, Utc::now()).await;
+                continue;
+            };
+            let stats_enabled = live_stats_enabled && streamer_stats_enabled;
             if !stats_enabled {
                 // Disabling statistics must stop an existing collector even when
                 // the live-status request below fails or no room can be resolved.
@@ -950,7 +974,7 @@ impl AppService {
             if index > 0 && index % 5 == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
-            let room_id = match streamer.room_id.clone() {
+            let room_id = match room_id {
                 Some(room_id) => Some(room_id),
                 None => match self.bili_client().resolve_room_id(&streamer.mid).await {
                     Ok(room_id) => {
@@ -1001,18 +1025,42 @@ impl AppService {
                     .await
                 {
                     Ok(session) => {
-                        self.live_stats
-                            .start(self.store.clone(), self.bili_client(), session)
-                            .await;
+                        if let Err(error) = self
+                            .live_stats
+                            .monitor(
+                                self.store.clone(),
+                                self.bili_client(),
+                                streamer.id,
+                                &room_id,
+                                Some(&session),
+                                snapshot.checked_at,
+                            )
+                            .await
+                        {
+                            tracing::warn!(%error, streamer_id = streamer.id, "切换直播采集场次失败");
+                        }
                     }
                     Err(error) => {
                         tracing::warn!(%error, streamer_id = streamer.id, "创建直播数据场次失败");
                     }
                 }
             } else if stats_enabled {
-                let open_session = self.store.latest_open_live_session(streamer.id).await?;
-                self.live_stats.stop(streamer.id, snapshot.checked_at).await;
-                if let Some(session) = open_session {
+                let monitored = self
+                    .live_stats
+                    .monitor(
+                        self.store.clone(),
+                        self.bili_client(),
+                        streamer.id,
+                        &room_id,
+                        None,
+                        snapshot.checked_at,
+                    )
+                    .await;
+                if let Err(error) = monitored {
+                    tracing::warn!(%error, streamer_id = streamer.id, "切换离线收入采集失败");
+                } else if let Some(session) =
+                    self.store.latest_open_live_session(streamer.id).await?
+                {
                     self.store
                         .finish_open_live_session(session.id, snapshot.checked_at)
                         .await?;
@@ -1181,7 +1229,7 @@ impl AppService {
         let mut analysis_cache: HashMap<String, CachedImageAnalysis> = HashMap::new();
         let mut event_state = RefreshEventState::default();
         let mut attempted_streamer_ids = HashSet::new();
-        let mut successfully_analyzed_streamer_ids = HashSet::new();
+        let mut analysis_outcomes = HashMap::<i64, AnalysisOutcomes>::new();
         let mut streamer_errors: HashMap<i64, String> = HashMap::new();
         for (index, (source_mid, targets)) in sources.iter().enumerate() {
             if index > 0 && index % 5 == 0 {
@@ -1199,7 +1247,11 @@ impl AppService {
                     on_progress,
                 );
             }
-            match self.bili_client().fetch_dynamics(source_mid, 20).await {
+            match self
+                .bili_client()
+                .fetch_dynamics_with_times(source_mid, 20)
+                .await
+            {
                 Ok(posts) => {
                     let stats = self
                         .process_source_posts_with_progress(
@@ -1220,42 +1272,9 @@ impl AppService {
                     report.cancelled_schedules += stats.cancelled_schedules;
                     report.llm_calls += stats.llm_calls;
                     report.llm_cache_hits += stats.llm_cache_hits;
-                    for target in targets {
-                        let state_key = format!("analysis-errors:v1:{}", target.id);
-                        let previous = self.store.get_client_sync_state(&state_key).await?;
-                        let mut unresolved: std::collections::BTreeMap<String, String> = previous
-                            .as_deref()
-                            .map(serde_json::from_str)
-                            .transpose()?
-                            .unwrap_or_default();
-                        for (identity, outcome) in &stats.analysis_outcomes {
-                            if let Some(message) = outcome {
-                                unresolved.insert(identity.clone(), message.clone());
-                            } else {
-                                unresolved.remove(identity);
-                            }
-                        }
-                        if !stats.analysis_outcomes.is_empty() {
-                            self.store
-                                .set_client_sync_state(
-                                    &state_key,
-                                    &serde_json::to_string(&unresolved)?,
-                                )
-                                .await?;
-                        }
-                        if let Some(error) = unresolved.values().next() {
-                            streamer_errors
-                                .entry(target.id)
-                                .or_insert_with(|| error.clone());
-                        }
-                        attempted_streamer_ids.insert(target.id);
-                        if let Some(error) = stats.analysis_errors.get(&target.id) {
-                            streamer_errors
-                                .entry(target.id)
-                                .or_insert_with(|| error.clone());
-                        } else if stats.analyzed_streamer_ids.contains(&target.id) {
-                            successfully_analyzed_streamer_ids.insert(target.id);
-                        }
+                    attempted_streamer_ids.extend(targets.iter().map(|target| target.id));
+                    for (id, outcomes) in stats.analysis_outcomes {
+                        analysis_outcomes.entry(id).or_default().extend(outcomes);
                     }
                 }
                 Err(error) => {
@@ -1293,7 +1312,32 @@ impl AppService {
                 {
                     continue;
                 }
-                let error = streamer_errors.get(&target.id).map(String::as_str);
+                // 同一主播可能有多个来源，全部处理完再判断之前的错误是否已恢复。
+                let state_key = format!("analysis-errors:v1:{}", target.id);
+                let previous = self.store.get_client_sync_state(&state_key).await?;
+                let mut unresolved: std::collections::BTreeMap<String, String> = previous
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default();
+                let outcomes = analysis_outcomes.remove(&target.id);
+                let analyzed = outcomes.is_some();
+                if let Some(outcomes) = outcomes {
+                    for (identity, outcome) in outcomes {
+                        if let Some(message) = outcome {
+                            unresolved.insert(identity, message);
+                        } else {
+                            unresolved.remove(&identity);
+                        }
+                    }
+                    self.store
+                        .set_client_sync_state(&state_key, &serde_json::to_string(&unresolved)?)
+                        .await?;
+                }
+                let error = streamer_errors
+                    .get(&target.id)
+                    .or_else(|| unresolved.values().next())
+                    .map(String::as_str);
                 match error {
                     Some(error) => {
                         self.store
@@ -1303,7 +1347,7 @@ impl AppService {
                             .failed_streamers
                             .push(format!("{}: {error}", target.name));
                     }
-                    None if successfully_analyzed_streamer_ids.contains(&target.id) => {
+                    None if analyzed => {
                         self.store.record_refresh_result(target.id, None).await?;
                         refreshed_streamer_ids.insert(target.id);
                     }
@@ -1354,12 +1398,13 @@ impl AppService {
         llm_config: Option<&LlmConfig>,
         analysis_cache: &mut HashMap<String, CachedImageAnalysis>,
     ) -> AppResult<ProcessStats> {
+        let posts = fetched_posts(posts, Utc::now());
         let mut event_state = RefreshEventState::default();
         let mut stats = self
             .process_source_posts_with_progress(
                 source_mid,
                 targets,
-                posts,
+                &posts,
                 settings,
                 llm_config,
                 analysis_cache,
@@ -1379,7 +1424,7 @@ impl AppService {
         &self,
         source_mid: &str,
         targets: &[Streamer],
-        posts: &[DynamicPost],
+        posts: &[FetchedDynamic],
         settings: &AppSettings,
         llm_config: Option<&LlmConfig>,
         analysis_cache: &mut HashMap<String, CachedImageAnalysis>,
@@ -1394,12 +1439,13 @@ impl AppService {
         let posts = ordered_posts.as_slice();
         let mut stats = ProcessStats::default();
         let analyze_images = llm_config.is_some() && settings.auto_analyze_images;
+        let target_keys = processing_target_keys(source_mid, targets, llm_config, analyze_images)?;
         let total_steps = posts.len()
             + if analyze_images {
                 posts
                     .iter()
-                    .filter(|post| post.reserve.is_none())
-                    .map(|post| post.images.len())
+                    .filter(|item| item.post.reserve.is_none())
+                    .map(|item| item.post.images.len())
                     .sum::<usize>()
             } else {
                 0
@@ -1427,22 +1473,48 @@ impl AppService {
                     on_progress,
                 );
             };
-        for post in posts {
+        for &item in posts {
+            let post = &item.post;
+            let mut state: DynamicProcessing = self
+                .store
+                .dynamic_post_state(&post.id)
+                .await?
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let card_changed = state.observe(item)?;
+            let pending = target_keys
+                .iter()
+                .filter(|(id, key)| state.completed.get(id) != Some(*key))
+                .map(|(&id, _)| id)
+                .collect::<HashSet<_>>();
+            if pending.is_empty() {
+                if card_changed {
+                    state.save(&self.store, item).await?;
+                }
+                completed_steps += 1;
+                if analyze_images && post.reserve.is_none() {
+                    completed_steps += post.images.len();
+                }
+                report_step("跳过已处理动态", completed_steps, total_steps, false);
+                continue;
+            }
+            let mut analysis_failed = false;
+            let previous_cancellations = event_state.cancellations.len();
             report_step(
                 &format!("识别动态日程（{} 条）", posts.len()),
                 completed_steps,
                 total_steps,
                 false,
             );
-            self.store.save_dynamic_post(post).await?;
-            let reserve_schedule = post
-                .reserve
+            let reserve_schedule = state
+                .reservation
                 .as_ref()
-                .and_then(|reserve| parse_reserve_schedule(reserve, post.published_at, now));
-            let reserve_start = reserve_schedule.as_ref().map(|schedule| schedule.start_at);
+                .filter(|schedule| schedule.start_at >= item.fetched_at);
+            let reserve_start = reserve_schedule.map(|schedule| schedule.start_at);
             if post.reserve.is_some() {
                 stats.cancelled_schedules += self
-                    .remove_stale_model_schedules_for_reserved_post(post, targets, reserve_start)
+                    .remove_stale_model_schedules_for_reserved_post(post, &pending, reserve_start)
                     .await?;
             }
             // 预约卡片只代表卡片上那一场。正文里另写了别的时间点时
@@ -1457,7 +1529,9 @@ impl AppService {
                 };
             if let Some(schedule) = reserve_schedule {
                 let context = reserve_context(post);
-                if let Some(target) = choose_text_target(source_mid, targets, &context) {
+                if let Some(target) = choose_text_target(source_mid, targets, &context)
+                    .filter(|target| pending.contains(&target.id))
+                {
                     let fingerprint = source_fingerprint(post, &schedule.title, "reserve");
                     let identity = format!("reserve:{}", post.id);
                     let participants = [target.name.clone()];
@@ -1475,7 +1549,7 @@ impl AppService {
                     if self
                         .upsert_candidate(
                             &target,
-                            &schedule,
+                            schedule,
                             "reserve",
                             post,
                             "editor",
@@ -1500,7 +1574,7 @@ impl AppService {
                     self.remove_stale_non_live_reserve_schedule(post).await?;
             }
 
-            self.apply_deterministic_reservation_time_change(source_mid, targets, post)
+            self.apply_deterministic_reservation_time_change(source_mid, targets, post, &pending)
                 .await?;
 
             let has_combined_images = post.reserve.is_none()
@@ -1516,12 +1590,10 @@ impl AppService {
                     let prompt_version = format!("{}-text-v9", config.prompt_version);
                     let cache_key =
                         analysis_cache_key(&post.id, &text_digest, &config.model, &prompt_version);
-                    let mut analysis_succeeded = false;
                     let cached_events = match self.store.get_text_analysis(&cache_key).await? {
                         Some(raw) => match events_from_raw(&raw, now) {
                             Ok(events) => {
                                 stats.llm_cache_hits += 1;
-                                analysis_succeeded = true;
                                 Some(events)
                             }
                             Err(error) => {
@@ -1540,7 +1612,6 @@ impl AppService {
                         {
                             Ok(analysis) => {
                                 stats.llm_calls += 1;
-                                analysis_succeeded = true;
                                 self.store
                                     .save_text_analysis(
                                         &cache_key,
@@ -1554,57 +1625,40 @@ impl AppService {
                                 Some(analysis.events)
                             }
                             Err(error) => {
+                                analysis_failed = true;
                                 tracing::warn!(%error, post_id = %post.id, "text analysis failed");
                                 let message = format!("动态文字分析失败: {error}");
-                                stats
-                                    .analysis_outcomes
-                                    .insert(format!("text:{}", post.id), Some(message.clone()));
-                                for target in targets {
-                                    let _ =
-                                        self.store.record_streamer_error(target.id, &message).await;
-                                    stats
-                                        .analysis_errors
-                                        .entry(target.id)
-                                        .or_insert_with(|| message.clone());
+                                stats.record_analysis(
+                                    &pending,
+                                    format!("text:{}", post.id),
+                                    Some(&message),
+                                );
+                                for &id in &pending {
+                                    let _ = self.store.record_streamer_error(id, &message).await;
                                 }
                                 None
                             }
                         },
                     };
-                    if analysis_succeeded {
-                        stats
-                            .analysis_outcomes
-                            .insert(format!("text:{}", post.id), None);
-                        stats
-                            .analyzed_streamer_ids
-                            .extend(targets.iter().map(|target| target.id));
+                    if events.is_some() {
+                        stats.record_analysis(&pending, format!("text:{}", post.id), None);
                     }
                     for (event_index, event) in events.unwrap_or_default().iter().enumerate() {
                         let event = canonicalize_event_participants(event, targets);
-                        if let Some(reserve_start) = reserve_start {
-                            // 预约动态只补正文里额外的那几场：与预约同时间的文字事件
-                            // 丢掉（卡片比正文准，避免把预约标题改成正文口播标题）；
-                            // 预约动态里的取消也不采信，取消仍走不带预约的公告，
-                            // 免得一句随口话把本条预约自己删掉。
-                            if event.start_at.is_some_and(|start_at| {
-                                same_schedule_slot(
-                                    start_at,
-                                    reserve_start,
-                                    RESERVE_DUPLICATE_TOLERANCE_MINUTES,
-                                )
-                            }) || event.action == LlmEventAction::Cancel
-                            {
-                                continue;
-                            }
+                        // 取消仍走不带预约的公告，避免一句随口话把本条预约自己删掉。
+                        if reserve_start.is_some() && event.action == LlmEventAction::Cancel {
+                            continue;
                         }
                         if let Some(target) =
                             match_event_target_for_post(&event, targets, &post.author_mid)
+                                .filter(|target| pending.contains(&target.id))
                         {
                             if event.action == LlmEventAction::Cancel {
                                 event_state.cancellations.push(PendingCancellation {
                                     target,
                                     event: event.clone(),
                                     source_post_id: post.id.clone(),
+                                    source_author_mid: post.author_mid.clone(),
                                     published_at: post.published_at,
                                 });
                                 continue;
@@ -1624,6 +1678,7 @@ impl AppService {
                                     &event,
                                     "text",
                                     post,
+                                    reserve_start,
                                     "editor",
                                     &identity,
                                     &fingerprint,
@@ -1749,31 +1804,28 @@ impl AppService {
                                             %image_url,
                                             "skip unsupported image"
                                         );
-                                        stats
-                                            .analysis_outcomes
-                                            .insert(format!("image:{}:{image_url}", post.id), None);
-                                        stats
-                                            .analyzed_streamer_ids
-                                            .extend(targets.iter().map(|target| target.id));
+                                        stats.record_analysis(
+                                            &pending,
+                                            format!("image:{}:{image_url}", post.id),
+                                            None,
+                                        );
                                         completed_steps += 1;
                                         continue;
                                     }
                                     Err(error) => {
+                                        analysis_failed = true;
                                         tracing::warn!(%error, post_id = %post.id, "image analysis failed");
                                         let message = format!("图片日程分析失败: {error}");
-                                        stats.analysis_outcomes.insert(
+                                        stats.record_analysis(
+                                            &pending,
                                             format!("image:{}:{image_url}", post.id),
-                                            Some(message.clone()),
+                                            Some(&message),
                                         );
-                                        for target in targets {
+                                        for &id in &pending {
                                             let _ = self
                                                 .store
-                                                .record_streamer_error(target.id, &message)
+                                                .record_streamer_error(id, &message)
                                                 .await;
-                                            stats
-                                                .analysis_errors
-                                                .entry(target.id)
-                                                .or_insert_with(|| message.clone());
                                         }
                                         completed_steps += 1;
                                         continue;
@@ -1781,12 +1833,11 @@ impl AppService {
                                 }
                             }
                         };
-                        stats
-                            .analyzed_streamer_ids
-                            .extend(targets.iter().map(|target| target.id));
-                        stats
-                            .analysis_outcomes
-                            .insert(format!("image:{}:{image_url}", post.id), None);
+                        stats.record_analysis(
+                            &pending,
+                            format!("image:{}:{image_url}", post.id),
+                            None,
+                        );
                         let digest = analysis.source_digest.clone();
                         let events = analysis.events.clone();
                         analysis_cache.insert(image_cache_key, analysis);
@@ -1794,12 +1845,14 @@ impl AppService {
                             let event = canonicalize_event_participants(event, targets);
                             if let Some(target) =
                                 match_event_target_for_post(&event, targets, &post.author_mid)
+                                    .filter(|target| pending.contains(&target.id))
                             {
                                 if event.action == LlmEventAction::Cancel {
                                     event_state.cancellations.push(PendingCancellation {
                                         target,
                                         event: event.clone(),
                                         source_post_id: post.id.clone(),
+                                        source_author_mid: post.author_mid.clone(),
                                         published_at: post.published_at,
                                     });
                                     continue;
@@ -1819,6 +1872,7 @@ impl AppService {
                                         &event,
                                         "image",
                                         post,
+                                        reserve_start,
                                         image_url,
                                         &identity,
                                         &fingerprint,
@@ -1835,6 +1889,17 @@ impl AppService {
                         completed_steps += 1;
                     }
                 }
+            }
+            if !analysis_failed {
+                for id in pending {
+                    state.completed.insert(id, target_keys[&id].clone());
+                }
+            }
+            if event_state.cancellations.len() > previous_cancellations && !analysis_failed {
+                // 取消公告要等其它来源的日程全部入库之后才生效。
+                event_state.pending_posts.push((item.clone(), state));
+            } else {
+                state.save(&self.store, item).await?;
             }
             completed_steps += 1;
             report_step("写入日程结果", completed_steps, total_steps, false);
@@ -1896,9 +1961,13 @@ impl AppService {
                     &pending.target,
                     &pending.event,
                     &pending.source_post_id,
+                    &pending.source_author_mid,
                     pending.published_at,
                 )
                 .await?;
+        }
+        for (item, state) in std::mem::take(&mut event_state.pending_posts) {
+            state.save(&self.store, &item).await?;
         }
         Ok(cancelled)
     }
@@ -1911,13 +1980,20 @@ impl AppService {
         event: &LlmEvent,
         source_kind: &str,
         post: &DynamicPost,
+        reserve_start: Option<DateTime<Utc>>,
         image_url: &str,
         source_identity: &str,
         source_fingerprint: &str,
     ) -> AppResult<(bool, bool)> {
         if event.action == LlmEventAction::Cancel {
             let cancelled = self
-                .cancel_schedule_from_event(target, event, &post.id, post.published_at)
+                .cancel_schedule_from_event(
+                    target,
+                    event,
+                    &post.id,
+                    &post.author_mid,
+                    post.published_at,
+                )
                 .await?
                 > 0;
             return Ok((false, cancelled));
@@ -1925,6 +2001,12 @@ impl AppService {
         let start_at = event
             .start_at
             .ok_or_else(|| AppError::validation("日程事件缺少开始时间"))?;
+        // 入库和去重共用同一个预约时间。正文可以补充其它场次，不能覆盖预约那一场。
+        if reserve_start.is_some_and(|start| {
+            same_schedule_slot(start_at, start, RESERVE_DUPLICATE_TOLERANCE_MINUTES)
+        }) {
+            return Ok((false, false));
+        }
         let schedule = ParsedSchedule {
             title: clean_schedule_title_value(event.title.clone(), target),
             start_at,
@@ -2082,21 +2164,17 @@ impl AppService {
     async fn remove_stale_model_schedules_for_reserved_post(
         &self,
         post: &DynamicPost,
-        targets: &[Streamer],
+        pending: &HashSet<i64>,
         reserve_start: Option<DateTime<Utc>>,
     ) -> AppResult<usize> {
         let Some(reserve_start) = reserve_start else {
             // 预约时间解析不出来时不做清理：这时正文可能是唯一来源。
             return Ok(0);
         };
-        let target_ids = targets
-            .iter()
-            .map(|target| target.id)
-            .collect::<HashSet<_>>();
         let mut removed = 0;
         for schedule in self.store.list_all_schedules().await? {
             if schedule.manual_locked
-                || !target_ids.contains(&schedule.streamer_id)
+                || !pending.contains(&schedule.streamer_id)
                 || schedule.source_post_id.as_deref() != Some(post.id.as_str())
                 || !matches!(schedule.source_kind.as_str(), "text" | "image")
                 || !same_schedule_slot(
@@ -2167,11 +2245,14 @@ impl AppService {
         source_mid: &str,
         targets: &[Streamer],
         post: &DynamicPost,
+        pending: &HashSet<i64>,
     ) -> AppResult<()> {
         if post.reserve.is_some() || !text_looks_like_schedule_time_change(&post.text) {
             return Ok(());
         }
-        let Some(target) = choose_text_target(source_mid, targets, &post.text) else {
+        let Some(target) = choose_text_target(source_mid, targets, &post.text)
+            .filter(|target| pending.contains(&target.id))
+        else {
             return Ok(());
         };
         // Relative dates such as “tomorrow” refer to the post publication date, not
@@ -2213,6 +2294,7 @@ impl AppService {
         target: &Streamer,
         event: &LlmEvent,
         source_post_id: &str,
+        source_author_mid: &str,
         published_at: DateTime<Utc>,
     ) -> AppResult<usize> {
         let mut candidates = if let Some(start_at) = event.start_at {
@@ -2241,6 +2323,13 @@ impl AppService {
                 .into_iter()
                 .map(|schedule| schedule.id)
                 .collect();
+            if selected.is_empty() {
+                selected =
+                    select_provenance_cancellation_candidates(&fallback, event, source_author_mid)
+                        .into_iter()
+                        .map(|schedule| schedule.id)
+                        .collect();
+            }
         }
         for schedule_id in &selected {
             self.store.delete_schedule(*schedule_id).await?;
@@ -2337,20 +2426,6 @@ impl AppService {
             .resolve_auto_schedule_title(target.id, &schedule.title, schedule.start_at)
             .await?;
         let schedule = &schedule;
-        // 带预约卡片的动态：卡片那一场以预约为准，文字/图片只允许补「另一个时间」的场次。
-        // 这里按时间差判断，而不是一刀切拒绝，否则正文里的第二场会连带被丢掉。
-        if matches!(source_kind, "text" | "image")
-            && post.reserve.is_some()
-            && post_reserve_start(post).is_some_and(|reserve_start| {
-                same_schedule_slot(
-                    schedule.start_at,
-                    reserve_start,
-                    RESERVE_DUPLICATE_TOLERANCE_MINUTES,
-                )
-            })
-        {
-            return Ok(false);
-        }
         if self
             .store
             .is_source_suppressed(target.id, &post.id, source_fingerprint)
@@ -2507,13 +2582,88 @@ struct PendingCancellation {
     target: Streamer,
     event: LlmEvent,
     source_post_id: String,
+    source_author_mid: String,
     published_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Default)]
 struct RefreshEventState {
     cancellations: Vec<PendingCancellation>,
+    pending_posts: Vec<(FetchedDynamic, DynamicProcessing)>,
 }
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct DynamicProcessing {
+    content_key: String,
+    card_key: Option<String>,
+    reservation: Option<ParsedSchedule>,
+    // 单人刷新和全量刷新共享官号动态，只给实际覆盖到的主播记成功。
+    completed: HashMap<i64, String>,
+}
+
+impl DynamicProcessing {
+    fn observe(&mut self, item: &FetchedDynamic) -> AppResult<bool> {
+        let post = &item.post;
+        let card = post.reserve.as_ref();
+        let card_key = card
+            .map(|r| serde_json::to_string(&(r.stype, &r.title, &r.description)))
+            .transpose()?
+            .map(|value| text_digest(&value));
+        let card_changed = self.card_key != card_key;
+        if card_changed {
+            // 同一份“明天”不能在下次刷新时再往后推一天。文案变化时只比较实际场次。
+            self.reservation =
+                card.and_then(|r| parse_reserve_schedule(r, post.published_at, item.fetched_at));
+            self.card_key = card_key;
+        }
+        let key = text_digest(&serde_json::to_string(&(
+            &post.author_mid,
+            post.published_at,
+            post.text.trim(),
+            &post.images,
+            card.map(|r| (r.stype, &r.title, r.live_room_id())),
+            &self.reservation,
+        ))?);
+        if self.content_key != key {
+            self.content_key = key;
+            self.completed.clear();
+        }
+        Ok(card_changed)
+    }
+
+    async fn save(&self, store: &SqliteStore, item: &FetchedDynamic) -> AppResult<()> {
+        let state = serde_json::to_string(self)?;
+        store
+            .save_dynamic_post_with_state(&item.post, item.fetched_at, Some(&state))
+            .await
+    }
+}
+
+fn processing_target_keys(
+    source_mid: &str,
+    targets: &[Streamer],
+    llm_config: Option<&LlmConfig>,
+    analyze_images: bool,
+) -> AppResult<HashMap<i64, String>> {
+    let model = llm_config.map(|config| (&config.model, &config.prompt_version));
+    targets
+        .iter()
+        .map(|target| {
+            let key = serde_json::to_string(&(
+                source_mid,
+                &target.mid,
+                &target.name,
+                &target.aliases,
+                &target.live_url,
+                model,
+                analyze_images,
+            ))?;
+            Ok((target.id, text_digest(&key)))
+        })
+        .collect()
+}
+
+type AnalysisOutcomes = HashMap<String, Option<String>>;
 
 #[derive(Debug, Default)]
 struct ProcessStats {
@@ -2521,9 +2671,18 @@ struct ProcessStats {
     cancelled_schedules: usize,
     llm_calls: usize,
     llm_cache_hits: usize,
-    analysis_errors: HashMap<i64, String>,
-    analysis_outcomes: HashMap<String, Option<String>>,
-    analyzed_streamer_ids: HashSet<i64>,
+    analysis_outcomes: HashMap<i64, AnalysisOutcomes>,
+}
+
+impl ProcessStats {
+    fn record_analysis(&mut self, targets: &HashSet<i64>, identity: String, error: Option<&str>) {
+        for &id in targets {
+            self.analysis_outcomes
+                .entry(id)
+                .or_default()
+                .insert(identity.clone(), error.map(str::to_owned));
+        }
+    }
 }
 
 fn is_asoul_member(mid: &str) -> bool {
@@ -2585,16 +2744,6 @@ fn reserve_context(post: &DynamicPost) -> String {
 /// 两个开始时间是否指向同一场直播。日程合并与预约去重共用同一容差。
 fn same_schedule_slot(left: DateTime<Utc>, right: DateTime<Utc>, tolerance_minutes: i64) -> bool {
     (left - right).num_minutes().abs() <= tolerance_minutes
-}
-
-/// 本条动态自带预约卡片的开始时间；卡片时间解析不出来时返回 `None`。
-///
-/// 用发布时间当“现在”解析，原因和 `apply_deterministic_reservation_time_change` 一致：
-/// 卡片上的“明天 06:00”是相对发布时刻说的，刷新时间再晚也不该把日期挪掉。
-fn post_reserve_start(post: &DynamicPost) -> Option<DateTime<Utc>> {
-    let reserve = post.reserve.as_ref()?;
-    parse_reserve_schedule(reserve, post.published_at, post.published_at)
-        .map(|schedule| schedule.start_at)
 }
 
 /// 正文里是否还写了与预约时间不同的另一个日程时间点。
@@ -3253,6 +3402,50 @@ fn split_cancellation_title(title: &str) -> Vec<String> {
         .collect()
 }
 
+fn select_provenance_cancellation_candidates<'a>(
+    candidates: &'a [Schedule],
+    event: &LlmEvent,
+    source_author_mid: &str,
+) -> Vec<&'a Schedule> {
+    let Some(start_at) = event.start_at else {
+        return Vec::new();
+    };
+    if source_author_mid.trim().is_empty() {
+        return Vec::new();
+    }
+    let requested_participants = normalized_cancellation_participants(&event.participants);
+    if requested_participants.len() < 2 {
+        return Vec::new();
+    }
+
+    let matches: Vec<&Schedule> = candidates
+        .iter()
+        .filter(|schedule| {
+            if schedule.source_author_mid.as_deref() != Some(source_author_mid)
+                || !same_schedule_slot(schedule.start_at, start_at, 10)
+            {
+                return false;
+            }
+            let scheduled_participants =
+                normalized_cancellation_participants(&schedule.participants);
+            scheduled_participants.len() >= 2 && scheduled_participants == requested_participants
+        })
+        .collect();
+    if matches.len() == 1 {
+        matches
+    } else {
+        Vec::new()
+    }
+}
+
+fn normalized_cancellation_participants(participants: &[String]) -> HashSet<String> {
+    participants
+        .iter()
+        .map(|participant| normalize_alias(participant))
+        .filter(|participant| !participant.is_empty())
+        .collect()
+}
+
 fn cancellation_candidate_is_eligible(
     schedule: &Schedule,
     source_post_id: &str,
@@ -3289,14 +3482,23 @@ fn text_digest(text: &str) -> String {
         .collect()
 }
 
-fn ordered_posts_oldest_first(posts: &[DynamicPost]) -> Vec<DynamicPost> {
-    let mut ordered = posts.to_vec();
-    ordered.sort_by(|left, right| {
-        left.published_at
-            .cmp(&right.published_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
+fn ordered_posts_oldest_first(posts: &[FetchedDynamic]) -> Vec<&FetchedDynamic> {
+    let mut seen = HashSet::new();
+    let mut ordered: Vec<_> = posts
+        .iter()
+        .filter(|item| seen.insert(&item.post.id))
+        .collect();
+    ordered.sort_by_key(|item| (item.post.published_at, &item.post.id));
     ordered
+}
+
+#[cfg(test)]
+fn fetched_posts(posts: &[DynamicPost], fetched_at: DateTime<Utc>) -> Vec<FetchedDynamic> {
+    posts
+        .iter()
+        .cloned()
+        .map(|post| FetchedDynamic { post, fetched_at })
+        .collect()
 }
 
 fn source_fingerprint(post: &DynamicPost, title: &str, source_kind: &str) -> String {
@@ -3437,7 +3639,7 @@ mod tests {
     async fn fertility_is_disabled_by_default_and_never_touches_the_network() {
         let store = SqliteStore::in_memory().await.expect("db");
         store
-            .add_subscription(&subscription("700", "丁"))
+            .add_streamer_subscription(&subscription("700", "丁"))
             .await
             .expect("streamer");
         let service = AppService::new(store.clone(), RuntimeSecrets::default()).expect("service");
@@ -3663,15 +3865,15 @@ mod tests {
         let store = SqliteStore::in_memory().await.expect("db");
         let members = [
             store
-                .add_subscription(&subscription("301", "乃琳"))
+                .add_streamer_subscription(&subscription("301", "乃琳"))
                 .await
                 .expect("乃琳"),
             store
-                .add_subscription(&subscription("302", "嘉然"))
+                .add_streamer_subscription(&subscription("302", "嘉然"))
                 .await
                 .expect("嘉然"),
             store
-                .add_subscription(&subscription("303", "贝拉"))
+                .add_streamer_subscription(&subscription("303", "贝拉"))
                 .await
                 .expect("贝拉"),
         ];
@@ -3701,11 +3903,11 @@ mod tests {
     async fn image_and_text_group_events_merge_across_owner_accounts() {
         let store = SqliteStore::in_memory().await.expect("db");
         let xinyi = store
-            .add_subscription(&subscription("401", "心宜不是心仪"))
+            .add_streamer_subscription(&subscription("401", "心宜不是心仪"))
             .await
             .expect("xinyi");
         let sinuo = store
-            .add_subscription(&subscription("402", "思诺snow"))
+            .add_streamer_subscription(&subscription("402", "思诺snow"))
             .await
             .expect("sinuo");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -3790,11 +3992,11 @@ mod tests {
     async fn group_text_merges_into_reservation_from_the_same_room() {
         let store = SqliteStore::in_memory().await.expect("db");
         let xinyi = store
-            .add_subscription(&subscription("401", "心宜不是心仪"))
+            .add_streamer_subscription(&subscription("401", "心宜不是心仪"))
             .await
             .expect("xinyi");
         let sinuo = store
-            .add_subscription(&subscription("402", "思诺snow"))
+            .add_streamer_subscription(&subscription("402", "思诺snow"))
             .await
             .expect("sinuo");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -3897,11 +4099,11 @@ mod tests {
     async fn group_event_creates_one_shared_schedule_with_external_room() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_subscription(&subscription("100", "嘉然今天吃什么"))
+            .add_streamer_subscription(&subscription("100", "嘉然今天吃什么"))
             .await
             .expect("first");
         let second = store
-            .add_subscription(&subscription("200", "贝拉kira"))
+            .add_streamer_subscription(&subscription("200", "贝拉kira"))
             .await
             .expect("second");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -3952,6 +4154,7 @@ mod tests {
                 &event,
                 "text",
                 &post,
+                None,
                 "editor",
                 "text:group-post:0",
                 "group-fingerprint",
@@ -4135,11 +4338,12 @@ mod tests {
         older.id = "older".to_owned();
         older.published_at = now;
         older.text = "旧".to_owned();
-        let ordered = ordered_posts_oldest_first(&[newer, older]);
+        let posts = fetched_posts(&[newer, older.clone(), older], now);
+        let ordered = ordered_posts_oldest_first(&posts);
         assert_eq!(
             ordered
                 .iter()
-                .map(|post| post.id.as_str())
+                .map(|item| item.post.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["older", "newer"]
         );
@@ -4149,7 +4353,7 @@ mod tests {
     async fn newer_post_updates_older_schedule_but_old_post_cannot_overwrite_it() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -4269,7 +4473,7 @@ mod tests {
     async fn authored_text_can_move_upcoming_reservation_time() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "乃琳Queen"))
+            .add_streamer_subscription(&subscription("100", "乃琳Queen"))
             .await
             .expect("streamer");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -4386,7 +4590,7 @@ mod tests {
     async fn source_processing_reports_real_stage_progress() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -4422,7 +4626,7 @@ mod tests {
             .process_source_posts_with_progress(
                 "100",
                 std::slice::from_ref(&streamer),
-                &[post],
+                &fetched_posts(&[post], Utc::now()),
                 &AppSettings::default(),
                 Some(&llm_config),
                 &mut cache,
@@ -4453,7 +4657,7 @@ mod tests {
     async fn model_cancel_event_deletes_matching_schedule() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let start_at = Utc::now() + Duration::days(1);
@@ -4537,10 +4741,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_cancel_uses_unique_source_participant_and_time_match_when_title_changed() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        let members = vec![
+            store
+                .add_streamer_subscription(&subscription("672342685", "乃琳Queen"))
+                .await
+                .expect("乃琳"),
+            store
+                .add_streamer_subscription(&subscription("672328094", "嘉然今天吃什么"))
+                .await
+                .expect("嘉然"),
+            store
+                .add_streamer_subscription(&subscription("672353429", "贝拉kira"))
+                .await
+                .expect("贝拉"),
+        ];
+        let now = Utc::now();
+        let start_at = now + Duration::days(1);
+        let participants = vec![
+            "乃琳Queen".to_owned(),
+            "嘉然今天吃什么".to_owned(),
+            "贝拉kira".to_owned(),
+        ];
+        let (schedule, _) = store
+            .upsert_schedule(&NewSchedule {
+                streamer_id: members[0].id,
+                participants: participants.clone(),
+                title: "解密大师，Trust me!".to_owned(),
+                start_at,
+                end_at: None,
+                room_url: None,
+                room_owner_mid: None,
+                room_owner_name: None,
+                source_kind: "image".to_owned(),
+                source_post_id: Some("old-official-post".to_owned()),
+                source_image_url: None,
+                source_author_mid: Some("703007996".to_owned()),
+                source_fingerprint: Some("old-fingerprint".to_owned()),
+                source_identity: Some("image:old-official-post:0".to_owned()),
+                source_published_at: Some(now - Duration::days(1)),
+                confidence: 0.95,
+            })
+            .await
+            .expect("old group schedule");
+        let analyzer = Arc::new(CountingAnalyzer {
+            calls: AtomicUsize::new(0),
+            text_calls: AtomicUsize::new(0),
+            events: Vec::new(),
+            text_events: vec![LlmEvent {
+                action: LlmEventAction::Cancel,
+                performer: "A-SOUL".to_owned(),
+                aliases: vec!["A-SOUL".to_owned()],
+                participants,
+                room_url: None,
+                room_owner: None,
+                room_owner_mid: None,
+                title: "A-SOUL游戏室".to_owned(),
+                start_at: Some(start_at),
+                end_at: None,
+                confidence: 0.97,
+            }],
+        });
+        let service = AppService::with_analyzer(store.clone(), RuntimeSecrets::default(), analyzer)
+            .expect("service");
+        let post = DynamicPost {
+            id: "new-official-cancel-post".to_owned(),
+            author_mid: "703007996".to_owned(),
+            author_name: "A-SOUL_Official".to_owned(),
+            published_at: now,
+            text: "原定20:00的团播改为电台".to_owned(),
+            images: Vec::new(),
+            source_url: "https://t.bilibili.com/new-official-cancel-post".to_owned(),
+            raw_kind: "dynamic".to_owned(),
+            reserve: None,
+        };
+        let config = LlmConfig {
+            base_url: "https://fixture.invalid/v1".to_owned(),
+            api_key: String::new(),
+            model: "fixture-model".to_owned(),
+            prompt_version: "fixture-v1".to_owned(),
+        };
+        let mut cache = HashMap::new();
+        let stats = service
+            .process_source_posts(
+                "703007996",
+                &members,
+                &[post],
+                &AppSettings::default(),
+                Some(&config),
+                &mut cache,
+            )
+            .await
+            .expect("process cancellation post");
+
+        assert_eq!(stats.cancelled_schedules, 1);
+        assert!(store.get_schedule(schedule.id).await.is_err());
+    }
+
+    #[tokio::test]
     async fn reserved_post_does_not_run_model_for_cancellation_text() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let published_at = Utc::now();
@@ -4661,11 +4964,11 @@ mod tests {
     async fn group_dedupe_prefers_and_preserves_manual_schedule() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_subscription(&subscription("301", "团播甲"))
+            .add_streamer_subscription(&subscription("301", "团播甲"))
             .await
             .expect("first");
         let second = store
-            .add_subscription(&subscription("302", "团播乙"))
+            .add_streamer_subscription(&subscription("302", "团播乙"))
             .await
             .expect("second");
         let service = AppService::new(store.clone(), RuntimeSecrets::default()).expect("service");
@@ -4796,15 +5099,105 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn provenance_cancellation_requires_explicit_unique_matching_group_identity() {
+        let now = Utc::now();
+        let schedule = Schedule {
+            id: 1,
+            streamer_id: 1,
+            streamer_name: "甲".to_owned(),
+            streamer_avatar: String::new(),
+            participants: vec!["甲".to_owned(), "乙".to_owned()],
+            title: "旧节目名".to_owned(),
+            start_at: now,
+            end_at: None,
+            room_url: None,
+            room_owner_mid: None,
+            room_owner_name: None,
+            source_kind: "image".to_owned(),
+            source_post_id: Some("old-post".to_owned()),
+            source_image_url: None,
+            source_author_mid: Some("official".to_owned()),
+            source_fingerprint: Some("fingerprint".to_owned()),
+            source_identity: Some("image:old-post:0".to_owned()),
+            source_published_at: Some(now - Duration::hours(1)),
+            weekly_rule_id: None,
+            weekly_occurrence_date: None,
+            confidence: 0.95,
+            manual_locked: false,
+            source_changed: false,
+            cancelled: false,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let event = LlmEvent {
+            action: LlmEventAction::Cancel,
+            performer: "甲、乙".to_owned(),
+            aliases: Vec::new(),
+            participants: vec!["乙".to_owned(), "甲".to_owned()],
+            room_url: None,
+            room_owner: None,
+            room_owner_mid: None,
+            title: "新公告里的节目名".to_owned(),
+            start_at: Some(now),
+            end_at: None,
+            confidence: 0.95,
+        };
+
+        assert_eq!(
+            select_provenance_cancellation_candidates(
+                std::slice::from_ref(&schedule),
+                &event,
+                "official"
+            )
+            .len(),
+            1
+        );
+        assert!(select_provenance_cancellation_candidates(
+            std::slice::from_ref(&schedule),
+            &event,
+            "different-official"
+        )
+        .is_empty());
+
+        let mut no_time = event.clone();
+        no_time.start_at = None;
+        assert!(select_provenance_cancellation_candidates(
+            std::slice::from_ref(&schedule),
+            &no_time,
+            "official"
+        )
+        .is_empty());
+
+        let mut different_participants = schedule.clone();
+        different_participants.participants = vec!["甲".to_owned(), "丙".to_owned()];
+        assert!(select_provenance_cancellation_candidates(
+            &[different_participants],
+            &event,
+            "official"
+        )
+        .is_empty());
+
+        let mut duplicate = schedule.clone();
+        duplicate.id = 2;
+        assert!(select_provenance_cancellation_candidates(
+            &[schedule, duplicate],
+            &event,
+            "official"
+        )
+        .is_empty());
+    }
+
     #[tokio::test]
     async fn shared_official_image_calls_model_once() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("first");
         let second = store
-            .add_subscription(&subscription("200", "乙"))
+            .add_streamer_subscription(&subscription("200", "乙"))
             .await
             .expect("second");
         store
@@ -4904,11 +5297,11 @@ mod tests {
     async fn official_text_post_splits_multiple_performers() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_subscription(&subscription("100", "甲酱"))
+            .add_streamer_subscription(&subscription("100", "甲酱"))
             .await
             .expect("first");
         let second = store
-            .add_subscription(&subscription("200", "乙酱"))
+            .add_streamer_subscription(&subscription("200", "乙酱"))
             .await
             .expect("second");
         store
@@ -5027,14 +5420,195 @@ mod tests {
             .await
             .expect("cached process");
         assert_eq!(second_stats.llm_calls, 0);
-        assert!(second_stats.llm_cache_hits >= 1);
+        assert_eq!(second_stats.llm_cache_hits, 0);
+        assert!(second_stats.analysis_outcomes.is_empty());
+        let unchanged = store.list_all_schedules().await.expect("unchanged");
+        assert_eq!(unchanged.len(), schedules.len());
+        for before in schedules {
+            let after = unchanged
+                .iter()
+                .find(|row| row.id == before.id)
+                .expect("same id");
+            assert_eq!(after.start_at, before.start_at);
+            assert_eq!(after.revision, before.revision);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_official_source_fills_new_target_without_reprocessing_old_one() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        let mut first_sub = subscription("672342685", "乃琳Queen");
+        first_sub.aliases = Some(vec!["乃琳".to_owned()]);
+        let first = store
+            .add_streamer_subscription(&first_sub)
+            .await
+            .expect("first");
+        let mut second_sub = subscription("672328094", "嘉然今天吃什么");
+        second_sub.aliases = Some(vec!["嘉然".to_owned()]);
+        let second = store
+            .add_streamer_subscription(&second_sub)
+            .await
+            .expect("second");
+        let now = Utc::now();
+        let text_events = vec![
+            LlmEvent {
+                action: LlmEventAction::Schedule,
+                performer: "乃琳".to_owned(),
+                aliases: Vec::new(),
+                participants: Vec::new(),
+                room_url: None,
+                room_owner: None,
+                room_owner_mid: None,
+                title: "乃琳电台".to_owned(),
+                start_at: Some(now + Duration::hours(2)),
+                end_at: None,
+                confidence: 0.95,
+            },
+            LlmEvent {
+                action: LlmEventAction::Schedule,
+                performer: "嘉然".to_owned(),
+                aliases: Vec::new(),
+                participants: Vec::new(),
+                room_url: None,
+                room_owner: None,
+                room_owner_mid: None,
+                title: "嘉然游戏".to_owned(),
+                start_at: Some(now + Duration::hours(3)),
+                end_at: None,
+                confidence: 0.95,
+            },
+        ];
+        let analyzer = Arc::new(CountingAnalyzer {
+            calls: AtomicUsize::new(0),
+            text_calls: AtomicUsize::new(0),
+            events: Vec::new(),
+            text_events,
+        });
+        let service =
+            AppService::with_analyzer(store.clone(), RuntimeSecrets::default(), analyzer.clone())
+                .expect("service");
+        let settings = AppSettings {
+            llm_model: "mock-text".to_owned(),
+            ..Default::default()
+        };
+        let config = LlmConfig {
+            base_url: "https://example.com/v1".to_owned(),
+            api_key: String::new(),
+            model: "mock-text".to_owned(),
+            prompt_version: "v1".to_owned(),
+        };
+        let post = DynamicPost {
+            id: "post-shared-official".to_owned(),
+            author_mid: "900".to_owned(),
+            author_name: "官方周表".to_owned(),
+            published_at: now,
+            text: "今晚乃琳和嘉然都有直播".to_owned(),
+            images: Vec::new(),
+            source_url: "https://t.bilibili.com/post-shared-official".to_owned(),
+            raw_kind: "DYNAMIC_TYPE_WORD".to_owned(),
+            reserve: None,
+        };
+
+        // 生产环境里 text_analyses 缓存的是模型原样输出的 snake_case JSON；
+        // 这里按同样格式预置缓存，避免测试用 camelCase 序列化造成的假失败。
+        let prompt_version = format!("{}-text-v9", config.prompt_version);
+        let digest = text_digest(post.text.trim());
+        let cache_key = analysis_cache_key(&post.id, &digest, &config.model, &prompt_version);
+        let text_raw = serde_json::json!([
+            {
+                "action": "schedule",
+                "performer": "乃琳",
+                "title": "乃琳电台",
+                "start_at": (now + Duration::hours(2)).to_rfc3339(),
+                "end_at": serde_json::Value::Null,
+                "confidence": 0.95,
+            },
+            {
+                "action": "schedule",
+                "performer": "嘉然",
+                "title": "嘉然游戏",
+                "start_at": (now + Duration::hours(3)).to_rfc3339(),
+                "end_at": serde_json::Value::Null,
+                "confidence": 0.95,
+            }
+        ]);
+        store
+            .save_text_analysis(
+                &cache_key,
+                &post.id,
+                &digest,
+                &config.model,
+                &prompt_version,
+                &text_raw,
+            )
+            .await
+            .expect("seed text cache");
+
+        // 先只刷新乃琳，官号同一条动态只为她建一场日程。
+        let first_stats = service
+            .process_source_posts(
+                "900",
+                std::slice::from_ref(&first),
+                std::slice::from_ref(&post),
+                &settings,
+                Some(&config),
+                &mut HashMap::new(),
+            )
+            .await
+            .expect("first process");
+        assert_eq!(first_stats.new_schedules, 1);
+        assert_eq!(first_stats.llm_calls, 0);
+        assert_eq!(first_stats.llm_cache_hits, 1);
+        let before = store
+            .list_all_schedules()
+            .await
+            .expect("schedules after first")
+            .into_iter()
+            .find(|schedule| schedule.streamer_id == first.id)
+            .expect("first schedule");
+
+        // 嘉然加入后，只想给嘉然补一场：乃琳不重跑、日程不动，分析结果也只记到嘉然。
+        let second_stats = service
+            .process_source_posts(
+                "900",
+                &[first.clone(), second.clone()],
+                std::slice::from_ref(&post),
+                &settings,
+                Some(&config),
+                &mut HashMap::new(),
+            )
+            .await
+            .expect("second process");
+        assert_eq!(second_stats.new_schedules, 1);
+        assert_eq!(second_stats.llm_calls, 0);
+        assert_eq!(second_stats.llm_cache_hits, 1);
+        let outcomes = second_stats
+            .analysis_outcomes
+            .get(&second.id)
+            .expect("second analyzed");
+        assert!(outcomes.values().all(Option::is_none));
+        assert!(!second_stats.analysis_outcomes.contains_key(&first.id));
+
+        let after = store
+            .get_schedule(before.id)
+            .await
+            .expect("first schedule kept");
+        assert_eq!(after.start_at, before.start_at);
+        assert_eq!(after.revision, before.revision);
+        let all = store
+            .list_all_schedules()
+            .await
+            .expect("schedules after second");
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|schedule| schedule.streamer_id == second.id));
+        assert_eq!(analyzer.text_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn schedules_within_ten_minutes_merge_sources() {
         let store = SqliteStore::in_memory().await.expect("db");
         store
-            .add_subscription(&subscription("300", "丙"))
+            .add_streamer_subscription(&subscription("300", "丙"))
             .await
             .expect("streamer");
         let targets = store.list_streamers().await.expect("targets");
@@ -5143,7 +5717,7 @@ mod tests {
     async fn missing_title_reuses_previous_matching_schedule() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("500", "戊"))
+            .add_streamer_subscription(&subscription("500", "戊"))
             .await
             .expect("streamer");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -5231,7 +5805,7 @@ mod tests {
     async fn missing_title_reuses_previous_matching_live_session() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("600", "己"))
+            .add_streamer_subscription(&subscription("600", "己"))
             .await
             .expect("streamer");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -5301,7 +5875,7 @@ mod tests {
     async fn video_reservation_is_skipped_and_removes_stale_reserve_schedule() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -5379,7 +5953,7 @@ mod tests {
     async fn reserved_dynamics_skip_models_and_remove_stale_model_schedules() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let now = Utc::now();
@@ -5524,7 +6098,7 @@ mod tests {
     async fn llm_schedule_does_not_override_reservation_title() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let analyzer = Arc::new(CountingAnalyzer {
@@ -5576,28 +6150,34 @@ mod tests {
             .await
             .expect("upsert candidate"));
 
-        let llm_schedule = ParsedSchedule {
+        let event = LlmEvent {
+            action: LlmEventAction::Schedule,
+            performer: streamer.name.clone(),
+            aliases: Vec::new(),
+            participants: Vec::new(),
+            room_url: None,
+            room_owner: None,
+            room_owner_mid: None,
             title: "电台".to_owned(),
-            start_at: reservation.start_at,
+            start_at: Some(reservation.start_at),
             end_at: None,
             confidence: 0.95,
         };
-        assert!(!service
-            .upsert_candidate(
+        let (inserted, cancelled) = service
+            .apply_llm_event(
                 &streamer,
-                &llm_schedule,
+                std::slice::from_ref(&streamer),
+                &event,
                 "text",
                 &post,
+                Some(reservation.start_at),
                 "editor",
                 "text:reserve-post:0",
                 "text-fingerprint",
-                None,
-                None,
-                None,
-                &[],
             )
             .await
-            .expect("upsert candidate"));
+            .expect("apply text event");
+        assert!(!inserted && !cancelled);
 
         let schedules = store
             .list_schedules(now, now + Duration::days(2), false)
@@ -5628,6 +6208,171 @@ mod tests {
         }
     }
 
+    async fn process_at(
+        service: &AppService,
+        targets: &[Streamer],
+        post: &DynamicPost,
+        fetched_at: DateTime<Utc>,
+        config: Option<&LlmConfig>,
+    ) -> ProcessStats {
+        let mut events = RefreshEventState::default();
+        let mut stats = service
+            .process_source_posts_with_progress(
+                &post.author_mid,
+                targets,
+                &fetched_posts(std::slice::from_ref(post), fetched_at),
+                &AppSettings::default(),
+                config,
+                &mut HashMap::new(),
+                &mut events,
+                None,
+                &|_| {},
+                0,
+                1,
+            )
+            .await
+            .expect("process");
+        stats.cancelled_schedules += service
+            .apply_pending_cancellations(&mut events)
+            .await
+            .expect("cancel");
+        stats
+    }
+
+    #[tokio::test]
+    async fn incremental_reservation_survives_midnight_and_only_updates_on_reschedule() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        let targets = [store
+            .add_streamer_subscription(&subscription("100", "甲"))
+            .await
+            .expect("streamer")];
+        let service = AppService::new(store.clone(), RuntimeSecrets::default()).expect("service");
+        let published = Utc.with_ymd_and_hms(2026, 12, 12, 3, 34, 2).unwrap();
+        let read = Utc.with_ymd_and_hms(2026, 12, 12, 16, 1, 0).unwrap();
+        let next_day = read + Duration::days(1);
+        let mut post = reserved_gate_post(published, "下周一晚上20:30见");
+        let card = post.reserve.take().expect("card");
+        process_at(&service, &targets, &post, published, None).await;
+        assert!(store.list_all_schedules().await.unwrap().is_empty());
+
+        post.reserve = Some(ReserveCard {
+            description: "明天 20:30 直播".to_owned(),
+            ..card
+        });
+        let first = process_at(&service, &targets, &post, read, None).await;
+        assert_eq!(first.new_schedules, 1);
+        let initial = store.list_all_schedules().await.unwrap().remove(0);
+        assert_eq!(
+            initial.start_at,
+            Utc.with_ymd_and_hms(2026, 12, 14, 12, 30, 0).unwrap()
+        );
+
+        // 重启后先读到旧的相对文案，再读到当天更新的文案。
+        let service = AppService::new(store.clone(), RuntimeSecrets::default()).expect("restart");
+        for description in ["明天 20:30 直播", "今天 20:30 直播", "12-14 20:30 直播"] {
+            post.reserve.as_mut().unwrap().description = description.to_owned();
+            let repeat = process_at(&service, &targets, &post, next_day, None).await;
+            assert_eq!(repeat.new_schedules, 0);
+            let current = store.get_schedule(initial.id).await.unwrap();
+            assert_eq!(current.start_at, initial.start_at);
+            assert_eq!(current.revision, initial.revision);
+        }
+
+        post.reserve.as_mut().unwrap().description = "今天 21:30 直播".to_owned();
+        process_at(&service, &targets, &post, next_day, None).await;
+        let changed = store.list_all_schedules().await.unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].id, initial.id);
+        assert_eq!(changed[0].start_at, initial.start_at + Duration::hours(1));
+        assert!(changed[0].revision > initial.revision);
+    }
+
+    #[derive(Default)]
+    struct RetryAnalyzer {
+        text_calls: AtomicUsize,
+        image_calls: AtomicUsize,
+    }
+
+    impl RetryAnalyzer {
+        fn attempt(calls: &AtomicUsize) -> AppResult<LlmAnalysis> {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(AppError::validation("retry"));
+            }
+            Ok(LlmAnalysis {
+                events: Vec::new(),
+                raw: json!([]),
+                source_digest: "mock".to_owned(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ContentAnalyzer for RetryAnalyzer {
+        async fn analyze_text(
+            &self,
+            _: &LlmConfig,
+            _: &str,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+        ) -> AppResult<LlmAnalysis> {
+            Self::attempt(&self.text_calls)
+        }
+
+        async fn analyze_image_url(
+            &self,
+            _: &LlmConfig,
+            _: &str,
+            _: &str,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+        ) -> AppResult<Option<LlmAnalysis>> {
+            Self::attempt(&self.image_calls).map(Some)
+        }
+    }
+
+    #[tokio::test]
+    async fn incremental_analysis_retries_failures_and_reopens_edited_posts() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        let targets = [store
+            .add_streamer_subscription(&subscription("100", "甲"))
+            .await
+            .expect("streamer")];
+        let analyzer = Arc::new(RetryAnalyzer::default());
+        let service = AppService::with_analyzer(store, RuntimeSecrets::default(), analyzer.clone())
+            .expect("service");
+        let mut config = LlmConfig {
+            base_url: "https://fixture.invalid/v1".to_owned(),
+            api_key: String::new(),
+            model: "fixture".to_owned(),
+            prompt_version: "v1".to_owned(),
+        };
+        let now = Utc::now();
+        let mut post = reserved_gate_post(now, "正文");
+        post.reserve = None;
+        process_at(&service, &targets, &post, now, None).await;
+        for calls in [&analyzer.text_calls, &analyzer.image_calls] {
+            let failed = process_at(&service, &targets, &post, now, Some(&config)).await;
+            assert!(failed.analysis_outcomes[&targets[0].id]
+                .values()
+                .any(Option::is_some));
+            let retried = process_at(&service, &targets, &post, now, Some(&config)).await;
+            assert_eq!(retried.llm_calls, 1);
+            assert!(retried.analysis_outcomes[&targets[0].id]
+                .values()
+                .all(Option::is_none));
+            let skipped = process_at(&service, &targets, &post, now, Some(&config)).await;
+            assert!(skipped.analysis_outcomes.is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            post.text.push_str("编辑");
+            process_at(&service, &targets, &post, now, Some(&config)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            post.images = vec!["https://i0.hdslb.com/bfs/new.jpg".to_owned()];
+        }
+        config.prompt_version = "v2".to_owned();
+        process_at(&service, &targets, &post, now, Some(&config)).await;
+        assert_eq!(analyzer.image_calls.load(Ordering::SeqCst), 4);
+    }
+
     #[test]
     fn reserved_body_gate_fires_only_for_a_second_time() {
         let published = DateTime::parse_from_rfc3339("2026-11-07T18:57:00+08:00")
@@ -5637,7 +6382,13 @@ mod tests {
             published,
             "明天6:00来看IG VS geng四强战！\n从现在开始做吧😈\n*今晚20:00来杂谈🥳",
         );
-        let reserve_start = post_reserve_start(&post).expect("reserve start");
+        let reserve_start = parse_reserve_schedule(
+            post.reserve.as_ref().expect("card"),
+            post.published_at,
+            published,
+        )
+        .expect("reservation")
+        .start_at;
         assert_eq!(reserve_start.to_string(), "2026-11-07 22:00:00 UTC");
         assert!(post_text_has_extra_schedule_time(&post, reserve_start));
 
@@ -5657,7 +6408,7 @@ mod tests {
     async fn reserved_post_schedules_second_event_and_drops_the_duplicate() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let now = Utc::now();
@@ -5767,7 +6518,7 @@ mod tests {
     async fn video_reserved_post_still_analyzes_live_text() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let now = Utc::now();
@@ -5843,7 +6594,7 @@ mod tests {
     async fn weekly_rules_materialize_idempotently_and_respect_skipped_occurrence() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&subscription("100", "甲"))
+            .add_streamer_subscription(&subscription("100", "甲"))
             .await
             .expect("streamer");
         let analyzer = Arc::new(CountingAnalyzer {

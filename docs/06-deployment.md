@@ -269,6 +269,47 @@ sqlite3 $backup "PRAGMA integrity_check;"
 
 如果无法使用 SQLite 备份工具，必须先正常停止服务并确认 `.db-wal`、`.db-shm` 已不存在，再复制主 `.db`。裸复制活动数据库主文件可能丢失 WAL 中的数据。
 
+### 查询直播营收明细
+
+启用直播数据采集后，服务端和本地采集客户端将普通礼物、大航海、醒目留言按场次写入 `live_revenue_events`。客户端连接服务端时，明细在服务端数据库中查询。服务端数据库位置取 `OSHICAL_DB_PATH`（默认 `./data/oshical.db`），本地客户端使用应用数据目录内的 `oshical.db`。
+
+开启全局及对应主播的直播数据采集后，未开播时也会维持直播间连接。平台推送的离线付费礼物及大航海凭据写入 `offline_revenue_events`，按 `event_at_us`（UTC Unix 微秒）归入收入汇总。采集自启用后收到的事件开始，断线期间或平台未推送的流水无法从该连接补录。
+
+用 SQLite 只读打开采集端数据库，将下方的 `:session_id` 绑定为场次 ID，或直接替换为该 ID。
+
+```sql
+SELECT captured_at, command, name, uid, quantity, raw_price, raw_total_coin,
+       coin_type, guard_level, accounted_cents
+FROM live_revenue_events
+WHERE live_session_id = :session_id
+ORDER BY id;
+```
+
+`raw_price` 保存平台上报的数值文本，醒目留言以元计，普通礼物和大航海保留其原始单位。`accounted_cents` 是程序计入对应类别营收的金额，单位为分。平台未提供可用 UID 时保存 `NULL`，银瓜子等计入金额为零的礼物也有记录。可用 `command = 'GUARD_BUY' AND guard_level = 3 AND accounted_cents = 190` 筛出计入 1.90 元的舰长事件。判断是否来自舰长红包或核实用户实付，还需对应的红包或订单凭据。
+
+### 核对大航海金额
+
+采集端把 `GUARD_BUY`、`USER_TOAST_MSG` 和 `USER_TOAST_MSG_V2` 都写入明细表。`raw_price` 和 `quantity` 分别保存上报的价格和数量，`guard_unit` 保存数量单位。`guard_start_time`、`platform_timestamp`、`payflow_id`、`guard_source` 和 `guard_op_type` 记录消息提供的关联字段。Toast 的 `accounted_cents` 为 0。`GUARD_BUY` 沿用现有计价和去重口径，`guard_counted = 0` 表示该消息被现有规则去重，`NULL` 表示历史记录或不适用。价格原值用于比较直播间上报金额。核对实付或红包来源需要相应的订单或红包凭据。
+
+在项目根目录用 SQLite 命令行运行以下只读查询，把数据库路径和场次 ID 换成实际值。
+
+```sh
+sqlite3 -readonly /opt/oshical/data/oshical.db ".headers on" ".mode column" ".parameter set ?1 186" ".read docs/guard-reconciliation.sql"
+```
+
+查询按场次读取已落盘的消息，每条消息占一行，配对与接收顺序和保存批次无关。`paired_event_id` 指向另一条消息，`paired_raw_price` 便于对照原价。
+
+| `match_status` | 含义 |
+| --- | --- |
+| `matched_payflow` | 两侧各有一个优先候选，支付流水号相同。 |
+| `candidate_exact_start` | 至少一侧缺支付流水号，UID、等级和开始时间完全相同，两侧各有一个优先候选。 |
+| `same_payflow_repeat` | 同命令、同支付流水号的重复记录，已保存的相关字段完全相同。 |
+| `payflow_conflict` | 两侧各有一个优先候选，支付流水号相同，双方提供的 UID 或等级有冲突。 |
+| `ambiguous` | 存在候选，但两侧未能唯一对应。同流水号收到不同金额或不同 Toast 版本时，也可能出现该状态。 |
+| `unmatched` | 缺少可关联的另一条消息。 |
+
+升级后的消息才有新增字段，历史场次保留原有明细。
+
 ## 5. 回滚
 
 1. 停止容器或服务端进程。

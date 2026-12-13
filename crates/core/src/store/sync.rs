@@ -613,7 +613,7 @@ mod tests {
 
     async fn fixture(store: &SqliteStore) -> Schedule {
         let streamer = store
-            .add_subscription(&AddSubscription {
+            .add_streamer_subscription(&AddSubscription {
                 mid: "100".into(),
                 name: Some("同步主播".into()),
                 avatar_url: None,
@@ -670,7 +670,7 @@ mod tests {
     async fn offline_create_preserves_participants_and_source_fields() {
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
-            .add_subscription(&AddSubscription {
+            .add_streamer_subscription(&AddSubscription {
                 mid: "100200300".into(),
                 name: Some("离线主播".into()),
                 avatar_url: None,
@@ -882,7 +882,7 @@ mod tests {
     async fn concurrent_subscription_updates_only_one_mutation_wins() {
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
-            .add_subscription(&AddSubscription {
+            .add_streamer_subscription(&AddSubscription {
                 mid: "310".into(),
                 name: Some("并发订阅主播".into()),
                 avatar_url: None,
@@ -923,7 +923,7 @@ mod tests {
     async fn subscription_replay_keeps_first_result_and_actor() {
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
-            .add_subscription(&AddSubscription {
+            .add_streamer_subscription(&AddSubscription {
                 mid: "311".into(),
                 name: Some("幂等订阅主播".into()),
                 avatar_url: None,
@@ -962,7 +962,7 @@ mod tests {
     async fn link_create_and_delete_replays_do_not_duplicate_or_return_404() {
         let store = SqliteStore::in_memory().await.unwrap();
         let streamer = store
-            .add_subscription(&AddSubscription {
+            .add_streamer_subscription(&AddSubscription {
                 mid: "312".into(),
                 name: Some("官号同步主播".into()),
                 avatar_url: None,

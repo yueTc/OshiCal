@@ -17,17 +17,17 @@ use crate::update_manager::{ServerUpdateManager, ServerUpdateSettings, ServerUpd
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::uri::{Authority, Uri};
-use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::SinkExt;
 use oshical_core::{
     load_settings, AppError, AppService, AppSettings, LlmConfig, LlmDiscoveryConfig, NewSchedule,
-    NewWeeklyScheduleRule, ProxyTestInput, SqliteStore, SyncMutation, UpdateSchedule,
-    UpdateSubscription, UpdateWeeklyScheduleRule,
+    NewWeeklyScheduleRule, ProxyTestInput, RevenueWindow, RevenueWindows, SqliteStore,
+    SyncMutation, UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +48,8 @@ pub struct AppState {
     pub hub: broadcast::Sender<Value>,
     pub jobs: RefreshJobManager,
     pub updates: ServerUpdateManager,
+    /// 多用户网页端的运行时：配置、Cookie 策略、审计密钥、令牌 pepper、验证码与邮件。
+    pub web: Arc<crate::web::WebRuntime>,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,6 +122,14 @@ impl ApiError {
             code: "MIGRATION_ID_CONFLICT".to_owned(),
             message: message.into(),
             status: StatusCode::BAD_REQUEST,
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: "NOT_FOUND".to_owned(),
+            message: message.into(),
+            status: StatusCode::NOT_FOUND,
         }
     }
 }
@@ -197,6 +207,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/schedules/{id}/cancel", post(cancel_schedule))
         .route("/api/live-sessions", get(list_live_sessions))
         .route(
+            "/api/live-revenue-summaries",
+            get(list_live_revenue_summaries),
+        )
+        .route(
             "/api/live-sessions/by-schedule/{id}",
             get(live_session_for_schedule),
         )
@@ -252,16 +266,34 @@ pub fn build_router(state: AppState) -> Router {
             Method::PUT,
             Method::DELETE,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            // 网页端的 CSRF 双提交令牌与设备标识：跨源开发时预检必须放行，
+            // 否则浏览器连请求都发不出去（生产是同源部署，本就不需要预检）。
+            HeaderName::from_static("x-csrf-token"),
+            HeaderName::from_static("x-device-id"),
+            HeaderName::from_static("x-request-id"),
+        ]);
 
     let dist =
         PathBuf::from(std::env::var("OSHICAL_WEB_DIR").unwrap_or_else(|_| "./dist".to_owned()));
     let index = dist.join("index.html");
     let bili_qr_manager = BiliQrManager::default();
-    Router::new()
+    let legacy_enabled = state.web.config.legacy_api_enabled;
+
+    // 多用户网页端命名空间始终挂载；旧桌面端 API 由配置开关决定是否仍然可用。
+    let mut router = Router::new()
         .route("/api/health", get(health))
-        .route("/api/ws", get(websocket))
-        .merge(protected)
+        .nest("/api/web/v1", crate::web::router(state.clone()));
+    if legacy_enabled {
+        router = router.route("/api/ws", get(websocket)).merge(protected);
+    } else {
+        // 关闭旧 API 时明确返回 404，而不是掉到静态文件回退里返回 index.html。
+        router = router.route("/api/{*rest}", any(legacy_api_disabled));
+    }
+
+    router
         .fallback_service(ServeDir::new(dist).not_found_service(ServeFile::new(index)))
         .layer(Extension(bili_qr_manager))
         .layer(Extension(migration_lock))
@@ -272,6 +304,10 @@ pub fn build_router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state)
+}
+
+async fn legacy_api_disabled() -> ApiError {
+    ApiError::not_found("旧版 API 已关闭，请使用 /api/web/v1")
 }
 
 async fn require_auth(
@@ -299,6 +335,13 @@ async fn reject_cross_site_unsafe_http(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    // 多用户网页端有自己的同源校验（`require_web_session` 用 WebConfig 里的
+    // `public_origin` / `extra_origins` 比对 Origin 与 Referer）。这里的旧校验只认
+    // 桌面端白名单，若一并套上去，线上自有域名会被误判成跨站而被 403。
+    if request.uri().path().starts_with("/api/web/") {
+        return next.run(request).await;
+    }
+
     if request.method() == Method::GET
         || request.method() == Method::HEAD
         || request.method() == Method::OPTIONS
@@ -613,6 +656,73 @@ async fn list_live_sessions(
     ok(state
         .service
         .list_live_sessions(query.streamer_id, query.limit.unwrap_or(50))
+        .await?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveRevenueSummaryQuery {
+    day_from: String,
+    day_to: Option<String>,
+    week_from: String,
+    week_to: Option<String>,
+    month_from: String,
+    month_to: Option<String>,
+    year_from: String,
+    year_to: Option<String>,
+    streamer_id: Option<i64>,
+}
+
+async fn list_live_revenue_summaries(
+    State(state): State<AppState>,
+    Query(query): Query<LiveRevenueSummaryQuery>,
+) -> ApiResult {
+    let now = Utc::now();
+    let day_to = query
+        .day_to
+        .as_deref()
+        .map(parse_datetime)
+        .transpose()?
+        .unwrap_or(now);
+    let week_to = query
+        .week_to
+        .as_deref()
+        .map(parse_datetime)
+        .transpose()?
+        .unwrap_or(now);
+    let month_to = query
+        .month_to
+        .as_deref()
+        .map(parse_datetime)
+        .transpose()?
+        .unwrap_or(now);
+    let year_to = query
+        .year_to
+        .as_deref()
+        .map(parse_datetime)
+        .transpose()?
+        .unwrap_or(now);
+    let windows = RevenueWindows {
+        day: RevenueWindow {
+            from: parse_datetime(&query.day_from)?,
+            to: day_to,
+        },
+        week: RevenueWindow {
+            from: parse_datetime(&query.week_from)?,
+            to: week_to,
+        },
+        month: RevenueWindow {
+            from: parse_datetime(&query.month_from)?,
+            to: month_to,
+        },
+        year: RevenueWindow {
+            from: parse_datetime(&query.year_from)?,
+            to: year_to,
+        },
+    };
+    ok(state
+        .service
+        .list_live_revenue_summaries(windows, query.streamer_id)
         .await?)
 }
 

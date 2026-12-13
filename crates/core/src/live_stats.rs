@@ -25,9 +25,12 @@ use tokio_tungstenite::{
 use crate::bilibili::BilibiliClient;
 use crate::error::{AppError, AppResult};
 use crate::models::{LiveSession, LiveSessionStats};
-use crate::store::SqliteStore;
+use crate::store::{GuardRevenueDetails, LiveRevenueEvent, SqliteStore};
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+const REVENUE_FLUSH_THRESHOLD: usize = 1024;
+const REVENUE_FLUSH_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_PENDING_REVENUE_EVENTS: usize = 16_384;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
@@ -55,6 +58,8 @@ pub struct LiveStatsManager {
 }
 
 struct TaskHandle {
+    room_id: String,
+    state: Arc<Mutex<RoomStats>>,
     stop: Option<oneshot::Sender<DateTime<Utc>>>,
     handle: tokio::task::JoinHandle<()>,
     generation: Arc<AtomicU64>,
@@ -141,6 +146,7 @@ impl BoundedSet {
 }
 
 struct CollectorStats {
+    offline: bool,
     peak_high_energy: i64,
     danmaku_count: i64,
     gift_count: i64,
@@ -158,6 +164,8 @@ struct CollectorStats {
     interactive_users: BoundedSet,
     paid_users: BoundedSet,
     dedup: BoundedSet,
+    pending_revenue_events: Vec<LiveRevenueEvent>,
+    revenue_event_overflow: bool,
     data_degraded: bool,
     connection_established: bool,
     has_connected_once: bool,
@@ -166,6 +174,7 @@ struct CollectorStats {
 impl Default for CollectorStats {
     fn default() -> Self {
         Self {
+            offline: false,
             peak_high_energy: 0,
             danmaku_count: 0,
             gift_count: 0,
@@ -183,6 +192,8 @@ impl Default for CollectorStats {
             interactive_users: BoundedSet::new(MAX_TRACKED_USERS, USER_TRACKING_TTL),
             paid_users: BoundedSet::new(MAX_TRACKED_USERS, USER_TRACKING_TTL),
             dedup: BoundedSet::new(MAX_DEDUP_EVENTS, EVENT_DEDUP_TTL),
+            pending_revenue_events: Vec::new(),
+            revenue_event_overflow: false,
             data_degraded: false,
             connection_established: false,
             has_connected_once: false,
@@ -211,6 +222,52 @@ impl CollectorStats {
             has_connected_once: resumed,
             ..Self::default()
         }
+    }
+
+    fn record_revenue(&mut self, event: LiveRevenueEvent) {
+        if self.offline && event.accounted_cents == 0 && event.guard_details.is_none() {
+            return;
+        }
+        if self.pending_revenue_events.len() >= MAX_PENDING_REVENUE_EVENTS {
+            if !self.revenue_event_overflow {
+                tracing::warn!("直播营收明细缓冲区已满，本场后续可能缺少部分明细");
+            }
+            self.revenue_event_overflow = true;
+            self.data_degraded = true;
+            return;
+        }
+        self.pending_revenue_events.push(event);
+    }
+
+    async fn persist(
+        &mut self,
+        store: &SqliteStore,
+        session_id: i64,
+        quality: &str,
+        state: &str,
+        ended_at: Option<DateTime<Utc>>,
+    ) -> AppResult<()> {
+        let snapshot = self.snapshot(quality, state);
+        if let Some(ended_at) = ended_at {
+            store
+                .finish_live_session_with_revenue(
+                    session_id,
+                    ended_at,
+                    &snapshot,
+                    &self.pending_revenue_events,
+                )
+                .await?;
+        } else {
+            store
+                .update_live_session_stats_with_revenue(
+                    session_id,
+                    &snapshot,
+                    &self.pending_revenue_events,
+                )
+                .await?;
+        }
+        self.pending_revenue_events.clear();
+        Ok(())
     }
 
     fn snapshot(&self, quality: &str, state: &str) -> LiveSessionStats {
@@ -247,6 +304,78 @@ impl CollectorStats {
     }
 }
 
+struct RoomStats {
+    streamer_id: i64,
+    session_id: Option<i64>,
+    stats: CollectorStats,
+}
+
+impl RoomStats {
+    fn new(streamer_id: i64, session: Option<&LiveSession>) -> Self {
+        let stats = match session {
+            Some(session) => {
+                CollectorStats::from_session(session, session.updated_at > session.created_at)
+            }
+            None => CollectorStats {
+                offline: true,
+                ..CollectorStats::default()
+            },
+        };
+        Self {
+            streamer_id,
+            session_id: session.map(|session| session.id),
+            stats,
+        }
+    }
+
+    async fn persist(
+        &mut self,
+        store: &SqliteStore,
+        quality: &str,
+        state: &str,
+        ended_at: Option<DateTime<Utc>>,
+    ) -> AppResult<()> {
+        if let Some(session_id) = self.session_id {
+            self.stats
+                .persist(store, session_id, quality, state, ended_at)
+                .await?;
+        } else if !self.stats.pending_revenue_events.is_empty() {
+            store
+                .save_offline_revenue(self.streamer_id, &self.stats.pending_revenue_events)
+                .await?;
+            self.stats.pending_revenue_events.clear();
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self, store: &SqliteStore, at: DateTime<Utc>) -> AppResult<()> {
+        let quality = if self.stats.reconnect_count == 0 {
+            "complete"
+        } else {
+            "partial"
+        };
+        self.persist(store, quality, "finished", Some(at)).await
+    }
+
+    async fn switch(
+        &mut self,
+        store: &SqliteStore,
+        session: Option<&LiveSession>,
+        at: DateTime<Utc>,
+    ) -> AppResult<()> {
+        if self.session_id == session.map(|session| session.id) {
+            return Ok(());
+        }
+        self.finish(store, at).await?;
+        let mut next = Self::new(self.streamer_id, session);
+        std::mem::swap(&mut next.stats.dedup, &mut self.stats.dedup);
+        next.stats.connection_established = self.stats.connection_established;
+        next.stats.has_connected_once |= self.stats.connection_established;
+        *self = next;
+        Ok(())
+    }
+}
+
 impl LiveStatsManager {
     async fn generation_counter(&self, streamer_id: i64) -> Arc<AtomicU64> {
         self.generations
@@ -266,15 +395,26 @@ impl LiveStatsManager {
             .clone()
     }
 
-    pub async fn start(&self, store: SqliteStore, bili: Arc<BilibiliClient>, session: LiveSession) {
-        let streamer_id = session.streamer_id;
+    pub async fn monitor(
+        &self,
+        store: SqliteStore,
+        bili: Arc<BilibiliClient>,
+        streamer_id: i64,
+        room_id: &str,
+        session: Option<&LiveSession>,
+        at: DateTime<Utc>,
+    ) -> AppResult<()> {
         let lifecycle = self.lifecycle_lock(streamer_id).await;
         let _lifecycle_guard = lifecycle.lock().await;
-        let mut tasks = self.tasks.lock().await;
-        if let Some(existing) = tasks.get(&streamer_id) {
-            if !existing.handle.is_finished() {
-                return;
-            }
+        let existing = self.tasks.lock().await.get(&streamer_id).and_then(|task| {
+            (!task.handle.is_finished() && task.room_id == room_id).then(|| task.state.clone())
+        });
+        if let Some(state) = existing {
+            return state.lock().await.switch(&store, session, at).await;
+        }
+        let old_task = self.tasks.lock().await.remove(&streamer_id);
+        if let Some(task) = old_task {
+            Self::stop_task(streamer_id, task, at).await;
         }
         let generation = self.generation_counter(streamer_id).await;
         let expected_generation = generation.fetch_add(1, Ordering::AcqRel).saturating_add(1);
@@ -283,28 +423,39 @@ impl LiveStatsManager {
             expected: expected_generation,
         };
         let (stop_tx, stop_rx) = oneshot::channel();
-        // 这条场次已经被写过（检查点、断流重开合并都会推 updated_at），说明采集端在它身上
-        // 已经跑过一轮：内存里的 UID 与去重集合都没了，不能承诺“完整”。
-        let resumed = session.updated_at > session.created_at;
-        let handle = tokio::spawn(run_collector(store, bili, session, stop_rx, token, resumed));
-        tasks.insert(
+        let state = Arc::new(Mutex::new(RoomStats::new(streamer_id, session)));
+        let handle = tokio::spawn(run_collector(
+            store,
+            bili,
+            room_id.to_owned(),
+            state.clone(),
+            stop_rx,
+            token,
+        ));
+        self.tasks.lock().await.insert(
             streamer_id,
             TaskHandle {
+                room_id: room_id.to_owned(),
+                state,
                 stop: Some(stop_tx),
                 handle,
                 generation,
                 expected_generation,
             },
         );
+        Ok(())
     }
 
     pub async fn stop(&self, streamer_id: i64, ended_at: DateTime<Utc>) {
         let lifecycle = self.lifecycle_lock(streamer_id).await;
         let _lifecycle_guard = lifecycle.lock().await;
         let entry = self.tasks.lock().await.remove(&streamer_id);
-        let Some(mut entry) = entry else {
-            return;
-        };
+        if let Some(entry) = entry {
+            Self::stop_task(streamer_id, entry, ended_at).await;
+        }
+    }
+
+    async fn stop_task(streamer_id: i64, mut entry: TaskHandle, ended_at: DateTime<Utc>) {
         if let Some(stop) = entry.stop.take() {
             let _ = stop.send(ended_at);
         }
@@ -328,95 +479,64 @@ impl LiveStatsManager {
 async fn run_collector(
     store: SqliteStore,
     bili: Arc<BilibiliClient>,
-    session: LiveSession,
+    room_id: String,
+    state: Arc<Mutex<RoomStats>>,
     mut stop_rx: oneshot::Receiver<DateTime<Utc>>,
     token: CollectorToken,
-    resumed: bool,
 ) {
-    let mut stats = CollectorStats::from_session(&session, resumed);
     let mut retry_delay = RECONNECT_DELAY;
-    loop {
+    let ended_at = loop {
         if !token.is_current() {
             return;
         }
-        match collect_once(&store, &bili, &session, &mut stats, &mut stop_rx, &token).await {
-            CollectResult::Stopped(ended_at) => {
-                let quality = if stats.reconnect_count == 0 {
-                    "complete"
-                } else {
-                    "partial"
-                };
-                if token.is_current() {
-                    if let Err(error) = store
-                        .finish_live_session(
-                            session.id,
-                            ended_at,
-                            &stats.snapshot(quality, "finished"),
-                        )
-                        .await
-                    {
-                        tracing::warn!(%error, session_id = session.id, "保存直播数据失败");
-                    }
-                }
-                return;
-            }
+        match collect_once(&store, &bili, &room_id, &state, &mut stop_rx, &token).await {
+            CollectResult::Stopped(ended_at) => break ended_at,
             CollectResult::Disconnected(error) => {
                 if !token.is_current() {
                     return;
                 }
-                stats.reconnect_count = stats.reconnect_count.saturating_add(1);
-                let current_delay = if stats.connection_established {
-                    retry_delay = RECONNECT_DELAY;
-                    RECONNECT_DELAY
-                } else {
-                    let delay = retry_delay;
-                    retry_delay = (retry_delay * 2).min(MAX_RECONNECT_DELAY);
+                let current_delay = {
+                    let mut state = state.lock().await;
+                    let stats = &mut state.stats;
+                    stats.reconnect_count = stats.reconnect_count.saturating_add(1);
+                    let delay = if stats.connection_established {
+                        retry_delay = RECONNECT_DELAY;
+                        RECONNECT_DELAY
+                    } else {
+                        let delay = retry_delay;
+                        retry_delay = (retry_delay * 2).min(MAX_RECONNECT_DELAY);
+                        delay
+                    };
+                    stats.connection_established = false;
+                    if let Err(store_error) =
+                        state.persist(&store, "partial", "reconnecting", None).await
+                    {
+                        tracing::warn!(%store_error, %room_id, "保存采集断点失败");
+                    }
                     delay
                 };
-                stats.connection_established = false;
-                if token.is_current() {
-                    if let Err(store_error) = store
-                        .update_live_session_stats(
-                            session.id,
-                            &stats.snapshot("partial", "reconnecting"),
-                        )
-                        .await
-                    {
-                        tracing::warn!(%store_error, session_id = session.id, "保存直播采集断点失败");
-                    }
-                }
+                let current_delay =
+                    current_delay + Duration::from_millis(rand::random_range(0..1000));
                 tracing::warn!(
                     %error,
-                    session_id = session.id,
+                    %room_id,
                     retry_in_seconds = current_delay.as_secs(),
-                    "直播数据连接中断，准备重连"
+                    "直播间连接中断，准备重连"
                 );
-                let stopped_at = tokio::select! {
-                    value = &mut stop_rx => Some(value),
-                    _ = tokio::time::sleep(current_delay) => None,
-                };
-                match stopped_at {
-                    Some(Ok(ended_at)) => {
-                        let quality = if stats.reconnect_count == 0 {
-                            "complete"
-                        } else {
-                            "partial"
-                        };
-                        if token.is_current() {
-                            let _ = store
-                                .finish_live_session(
-                                    session.id,
-                                    ended_at,
-                                    &stats.snapshot(quality, "finished"),
-                                )
-                                .await;
-                        }
-                        return;
-                    }
-                    Some(Err(_)) => return,
-                    None => {}
+                tokio::select! {
+                    value = &mut stop_rx => match value {
+                        Ok(ended_at) => break ended_at,
+                        Err(_) => return,
+                    },
+                    _ = tokio::time::sleep(current_delay) => {}
                 }
             }
+        }
+    };
+    if token.is_current() {
+        let mut state = state.lock().await;
+        if let Err(error) = state.finish(&store, ended_at).await {
+            tracing::warn!(%error, %room_id, "保存直播间采集数据失败");
         }
     }
 }
@@ -429,8 +549,8 @@ enum CollectResult {
 async fn collect_once(
     store: &SqliteStore,
     bili: &BilibiliClient,
-    session: &LiveSession,
-    stats: &mut CollectorStats,
+    room_id: &str,
+    state: &Mutex<RoomStats>,
     stop_rx: &mut oneshot::Receiver<DateTime<Utc>>,
     collector_token: &CollectorToken,
 ) -> CollectResult {
@@ -442,7 +562,7 @@ async fn collect_once(
                 Err(_) => CollectResult::Disconnected("直播采集停止信号断开".to_owned()),
             };
         }
-        result = bili.fetch_live_danmu_info(&session.room_id) => result,
+        result = bili.fetch_live_danmu_info(room_id) => result,
     };
     let info = match info {
         Ok(value) => value,
@@ -451,7 +571,7 @@ async fn collect_once(
     let cookie_revision = info.cookie_revision;
     let mut auth = serde_json::json!({
         "uid": info.uid,
-        "roomid": session.room_id.parse::<u64>().unwrap_or_default(),
+        "roomid": room_id.parse::<u64>().unwrap_or_default(),
         "protover": 2,
         "platform": "web",
         "type": 2,
@@ -495,7 +615,8 @@ async fn collect_once(
             }
         };
         let (mut writer, mut reader) = socket.split();
-        stats.connection_established = false;
+        let mut authenticated = false;
+        state.lock().await.stats.connection_established = false;
         let mut last_received = Instant::now();
         if bili.cookie_revision() != cookie_revision {
             return CollectResult::Disconnected("B 站登录状态变化，重新认证直播连接".to_owned());
@@ -543,7 +664,7 @@ async fn collect_once(
                         Err(_) => CollectResult::Disconnected("直播采集停止信号断开".to_owned()),
                     };
                 }
-                _ = &mut auth_timeout, if !stats.connection_established => {
+                _ = &mut auth_timeout, if !authenticated => {
                     { last_error = Some("弹幕服务器认证超时".to_owned()); continue 'endpoints; }
                 }
                 _ = heartbeat.tick() => {
@@ -580,11 +701,11 @@ async fn collect_once(
                         if !collector_token.is_current() {
                             return CollectResult::Disconnected("直播采集任务已过期".to_owned());
                         }
-                        if let Err(error) = store.update_live_session_stats(
-                            session.id,
-                            &stats.snapshot("collecting", "active"),
-                        ).await {
-                            tracing::warn!(%error, session_id = session.id, "保存直播统计检查点失败");
+                        if let Err(error) = state.lock().await
+                            .persist(store, "collecting", "active", None)
+                            .await
+                        {
+                            tracing::warn!(%error, %room_id, "保存直播统计检查点失败");
                         }
                     }
                 }
@@ -592,20 +713,24 @@ async fn collect_once(
                     last_received = Instant::now();
                     match message {
                         Some(Ok(Message::Binary(bytes))) => {
-                            parse_live_packets(stats, &bytes, 0);
+                            let mut state = state.lock().await;
+                            parse_live_packets(&mut state.stats, &bytes, 0);
+                            authenticated = state.stats.connection_established;
                         }
                         Some(Ok(Message::Text(text))) => {
+                            let mut state = state.lock().await;
+                            let stats = &mut state.stats;
                             if text.len() <= MAX_MESSAGE_BYTES {
                                 match serde_json::from_str::<Value>(text.as_str()) {
                                     Ok(value) => parse_live_message(stats, &value),
                                     Err(error) => {
                                         stats.data_degraded = true;
-                                        tracing::warn!(%error, session_id = session.id, "直播文本消息 JSON 解析失败");
+                                        tracing::warn!(%error, %room_id, "直播文本消息 JSON 解析失败");
                                     }
                                 }
                             } else {
                                 stats.data_degraded = true;
-                                tracing::warn!(session_id = session.id, "直播文本消息超过大小限制");
+                                tracing::warn!(%room_id, "直播文本消息超过大小限制");
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
@@ -635,6 +760,19 @@ async fn collect_once(
                         }
                         _ => {}
                     }
+                }
+            }
+            if last_checkpoint.elapsed() >= REVENUE_FLUSH_MIN_INTERVAL {
+                let mut state = state.lock().await;
+                if state.stats.pending_revenue_events.len() < REVENUE_FLUSH_THRESHOLD {
+                    continue;
+                }
+                if !collector_token.is_current() {
+                    return CollectResult::Disconnected("直播采集任务已过期".to_owned());
+                }
+                last_checkpoint = Instant::now();
+                if let Err(error) = state.persist(store, "collecting", "active", None).await {
+                    tracing::warn!(%error, %room_id, "保存直播营收明细批次失败");
                 }
             }
         }
@@ -963,6 +1101,19 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
         .next()
         .unwrap_or_default();
     let data = value.get("data").unwrap_or(&Value::Null);
+    if stats.offline
+        && !matches!(
+            cmd,
+            "SEND_GIFT"
+                | "SEND_GIFT_V2"
+                | "SUPER_CHAT_MESSAGE"
+                | "GUARD_BUY"
+                | "USER_TOAST_MSG"
+                | "USER_TOAST_MSG_V2"
+        )
+    {
+        return;
+    }
     match cmd {
         "ONLINE_RANK_COUNT" => {
             // B 站公开事件中的高能用户在线上限，不是直播间热度值。
@@ -991,14 +1142,15 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
         "SEND_GIFT" => {
             add_gift(
                 stats,
+                "SEND_GIFT",
                 event_sender_uid(data),
                 data.get("giftId").and_then(Value::as_i64).unwrap_or(0),
                 data.get("giftName")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
-                data.get("num").and_then(Value::as_i64).unwrap_or(1),
-                data.get("price").and_then(Value::as_i64).unwrap_or(0),
-                data.get("total_coin").and_then(Value::as_i64).unwrap_or(0),
+                data.get("num").and_then(Value::as_i64),
+                data.get("price").and_then(Value::as_i64),
+                data.get("total_coin").and_then(Value::as_i64),
                 data.get("coin_type")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
@@ -1022,10 +1174,11 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
             for gift in gifts {
                 add_gift(
                     stats,
+                    "SEND_GIFT_V2",
                     Some(gift.uid.to_string()),
                     gift.gift_id,
                     &gift.gift_name,
-                    gift.num,
+                    Some(gift.num),
                     gift.price,
                     gift.total_coin,
                     &gift.coin_type,
@@ -1071,6 +1224,7 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                 }
                 None => 0,
             };
+            let previous_cents = stats.super_chat_revenue_cents;
             if cents > 0 {
                 stats.revenue_cents = stats.revenue_cents.saturating_add(cents);
                 stats.super_chat_revenue_cents =
@@ -1081,6 +1235,23 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                     stats.data_degraded = true;
                 }
             }
+            stats.record_revenue(LiveRevenueEvent {
+                command: "SUPER_CHAT_MESSAGE",
+                captured_at: Utc::now(),
+                occurred_at: event_time(data.get("start_time").and_then(audit_integer)),
+                name: "醒目留言".to_owned(),
+                uid: uid.as_deref().map(|uid| audit_text(uid, 128)),
+                quantity: Some(1),
+                raw_price: amount_value
+                    .filter(|price| price.is_number())
+                    .map(Value::to_string),
+                raw_total_coin: None,
+                coin_type: None,
+                gift_id: None,
+                guard_level: None,
+                accounted_cents: stats.super_chat_revenue_cents - previous_cents,
+                guard_details: None,
+            });
         }
         "GUARD_BUY" => {
             let uid = event_sender_uid(data);
@@ -1096,7 +1267,9 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                     .unwrap_or_default(),
                 data.get("price").and_then(Value::as_i64).unwrap_or(0)
             );
-            if !mark_unique_event(stats, key) {
+            let counted = mark_unique_event(stats, key);
+            if !counted {
+                stats.record_revenue(guard_revenue_event("GUARD_BUY", data, uid, Some(false), 0));
                 return;
             }
             stats.guard_count = stats.guard_count.saturating_add(1);
@@ -1113,6 +1286,7 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                 stats.data_degraded = true;
             }
             let cents = raw_guard_price.unwrap_or(0).max(0) / 10;
+            let previous_cents = stats.guard_revenue_cents;
             if cents > 0 {
                 stats.revenue_cents = stats.revenue_cents.saturating_add(cents);
                 stats.guard_revenue_cents = stats.guard_revenue_cents.saturating_add(cents);
@@ -1122,26 +1296,139 @@ fn parse_live_message(stats: &mut CollectorStats, value: &Value) {
                     stats.data_degraded = true;
                 }
             }
+            stats.record_revenue(guard_revenue_event(
+                "GUARD_BUY",
+                data,
+                uid,
+                Some(true),
+                stats.guard_revenue_cents - previous_cents,
+            ));
         }
+        "USER_TOAST_MSG" => stats.record_revenue(guard_revenue_event(
+            "USER_TOAST_MSG",
+            data,
+            event_sender_uid(data),
+            None,
+            0,
+        )),
+        "USER_TOAST_MSG_V2" => stats.record_revenue(guard_revenue_event(
+            "USER_TOAST_MSG_V2",
+            data,
+            event_sender_uid(data),
+            None,
+            0,
+        )),
         _ => {}
+    }
+}
+
+fn guard_revenue_event(
+    command: &'static str,
+    data: &Value,
+    uid: Option<String>,
+    counted: Option<bool>,
+    accounted_cents: i64,
+) -> LiveRevenueEvent {
+    let (guard, pay) = if command == "USER_TOAST_MSG_V2" {
+        (
+            data.get("guard_info").unwrap_or(&Value::Null),
+            data.get("pay_info").unwrap_or(&Value::Null),
+        )
+    } else {
+        (data, data)
+    };
+    let guard_level = guard.get("guard_level").and_then(audit_integer);
+    let name = [data.get("gift_name"), guard.get("role_name")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|name| !name.trim().is_empty())
+        .unwrap_or(match guard_level {
+            Some(1) => "总督",
+            Some(2) => "提督",
+            Some(3) => "舰长",
+            _ => "大航海",
+        });
+    let payflow_id = [pay.get("payflow_id"), data.get("payflow_id")]
+        .into_iter()
+        .flatten()
+        .filter_map(value_to_string)
+        .find_map(|id| {
+            let id = id.trim();
+            // A clipped ID could create a false match.
+            (!id.is_empty() && id != "0" && id.len() <= 128).then(|| id.to_owned())
+        });
+    LiveRevenueEvent {
+        command,
+        captured_at: Utc::now(),
+        occurred_at: event_time(data.get("timestamp").and_then(audit_integer)),
+        name: audit_text(name, 512),
+        uid: uid.filter(|uid| uid.len() <= 128),
+        quantity: pay.get("num").and_then(audit_integer),
+        raw_price: pay.get("price").and_then(|price| {
+            price
+                .as_str()
+                .map(|value| audit_text(value, 128))
+                .or_else(|| price.is_number().then(|| price.to_string()))
+        }),
+        raw_total_coin: pay.get("total_coin").and_then(audit_integer),
+        coin_type: None,
+        gift_id: data.get("gift_id").and_then(audit_integer),
+        guard_level,
+        accounted_cents,
+        guard_details: Some(GuardRevenueDetails {
+            start_time: guard.get("start_time").and_then(audit_integer),
+            timestamp: data.get("timestamp").and_then(audit_integer),
+            payflow_id,
+            source: data
+                .pointer("/option/source")
+                .or_else(|| data.get("source"))
+                .and_then(audit_integer),
+            op_type: guard
+                .get("op_type")
+                .or_else(|| data.get("op_type"))
+                .and_then(audit_integer),
+            unit: pay
+                .get("unit")
+                .and_then(Value::as_str)
+                .map(|unit| audit_text(unit, 32)),
+            counted,
+        }),
+    }
+}
+
+fn audit_integer(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn event_time(timestamp: Option<i64>) -> Option<DateTime<Utc>> {
+    let timestamp = timestamp.filter(|&value| value >= 1_000_000_000)?;
+    if timestamp >= 1_000_000_000_000 {
+        DateTime::from_timestamp_millis(timestamp)
+    } else {
+        DateTime::from_timestamp(timestamp, 0)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn add_gift(
     stats: &mut CollectorStats,
+    command: &'static str,
     uid: Option<String>,
     gift_id: i64,
     gift_name: &str,
-    num: i64,
-    price: i64,
-    total_coin: i64,
+    raw_quantity: Option<i64>,
+    raw_price: Option<i64>,
+    raw_total_coin: Option<i64>,
     coin_type: &str,
     tid: &str,
     timestamp: i64,
 ) {
     let uid = normalize_uid(uid.as_deref());
     let user_key = uid.as_deref().unwrap_or("anonymous");
+    let num = raw_quantity.unwrap_or(1);
+    let price = raw_price.unwrap_or(0);
+    let total_coin = raw_total_coin.unwrap_or(0);
     let key = if tid.trim().is_empty() {
         format!("gift:{user_key}:{gift_id}:{num}:{timestamp}:{price}:{gift_name}")
     } else {
@@ -1183,6 +1470,7 @@ fn add_gift(
     } else {
         coins / 10
     };
+    let previous_cents = stats.gift_revenue_cents;
     if cents > 0 {
         stats.revenue_cents = stats.revenue_cents.saturating_add(cents);
         stats.gift_revenue_cents = stats.gift_revenue_cents.saturating_add(cents);
@@ -1192,6 +1480,30 @@ fn add_gift(
             stats.data_degraded = true;
         }
     }
+    stats.record_revenue(LiveRevenueEvent {
+        command,
+        captured_at: Utc::now(),
+        occurred_at: event_time(Some(timestamp)),
+        name: audit_text(gift_name, 512),
+        uid: uid.as_deref().map(|uid| audit_text(uid, 128)),
+        quantity: raw_quantity,
+        raw_price: raw_price.map(|price| price.to_string()),
+        raw_total_coin,
+        coin_type: (!coin_type.is_empty()).then(|| audit_text(coin_type, 32)),
+        gift_id: (gift_id != 0).then_some(gift_id),
+        guard_level: None,
+        accounted_cents: stats.gift_revenue_cents - previous_cents,
+        guard_details: None,
+    });
+}
+
+// A pending batch must stay bounded even when event strings are unusually large.
+fn audit_text(value: &str, max_bytes: usize) -> String {
+    let mut end = value.len().min(max_bytes);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
 }
 
 fn event_sender_uid(data: &Value) -> Option<String> {
@@ -1215,6 +1527,9 @@ fn normalize_uid(uid: Option<&str>) -> Option<String> {
 }
 
 fn add_interactive_user(stats: &mut CollectorStats, uid: &str) {
+    if stats.offline {
+        return;
+    }
     let Some(uid) = normalize_uid(Some(uid)) else {
         return;
     };
@@ -1225,6 +1540,9 @@ fn add_interactive_user(stats: &mut CollectorStats, uid: &str) {
 }
 
 fn add_paid_user(stats: &mut CollectorStats, uid: &str) {
+    if stats.offline {
+        return;
+    }
     let Some(uid) = normalize_uid(Some(uid)) else {
         return;
     };
@@ -1279,8 +1597,8 @@ struct GiftV2 {
     gift_id: i64,
     gift_name: String,
     num: i64,
-    price: i64,
-    total_coin: i64,
+    price: Option<i64>,
+    total_coin: Option<i64>,
     coin_type: String,
     tid: String,
     timestamp: i64,
@@ -1427,16 +1745,16 @@ fn optional_protobuf_i64(
     fields: &HashMap<u32, Vec<ProtoValue>>,
     id: u32,
     label: &str,
-) -> AppResult<i64> {
+) -> AppResult<Option<i64>> {
     let Some(value) = field_varint(fields, id)? else {
-        return Ok(0);
+        return Ok(None);
     };
     if value > i64::MAX as u64 {
         return Err(AppError::validation(format!(
             "SEND_GIFT_V2 {label}超出范围"
         )));
     }
-    Ok(value as i64)
+    Ok(Some(value as i64))
 }
 
 fn decode_send_gift_v2(pb: &str) -> AppResult<Vec<GiftV2>> {
@@ -1467,7 +1785,7 @@ fn decode_send_gift_v2(pb: &str) -> AppResult<Vec<GiftV2>> {
         let num = required_protobuf_i64(&fields, 3, "礼物数量")?;
         let price = optional_protobuf_i64(&fields, 5, "礼物单价")?;
         let total_coin = optional_protobuf_i64(&fields, 7, "礼物总价")?;
-        let timestamp = optional_protobuf_i64(&fields, 10, "礼物时间")?;
+        let timestamp = optional_protobuf_i64(&fields, 10, "礼物时间")?.unwrap_or(0);
         if field_varint(&fields, 14)?.unwrap_or(0) > i64::MAX as u64 {
             return Err(AppError::validation("SEND_GIFT_V2 连击总价超出范围"));
         }
@@ -1717,6 +2035,7 @@ mod tests {
         );
         assert_eq!(stats.revenue_cents, 100);
         assert_eq!(stats.paid_user_count, 0);
+        assert_eq!(stats.pending_revenue_events[0].uid, None);
         assert_eq!(
             stats.snapshot("complete", "finished").data_quality,
             "partial"
@@ -1748,6 +2067,13 @@ mod tests {
         assert_eq!(stats.revenue_cents, 100);
         assert_eq!(stats.interactive_user_count, 1);
         assert_eq!(stats.paid_user_count, 1);
+        assert_eq!(stats.pending_revenue_events.len(), 1);
+        let saved = &stats.pending_revenue_events[0];
+        assert_eq!(saved.name, "gift");
+        assert_eq!(saved.uid.as_deref(), Some("7"));
+        assert_eq!(saved.raw_price.as_deref(), Some("500"));
+        assert_eq!(saved.raw_total_coin, Some(1000));
+        assert_eq!(saved.accounted_cents, 100);
     }
 
     #[test]
@@ -1774,6 +2100,75 @@ mod tests {
         assert_eq!(stats.revenue_cents, 3100);
         assert_eq!(stats.interactive_user_count, 2);
         assert_eq!(stats.paid_user_count, 2);
+        assert_eq!(stats.pending_revenue_events.len(), 3);
+        assert_eq!(stats.pending_revenue_events[0].accounted_cents, 3000);
+        assert_eq!(stats.pending_revenue_events[1].name, "舰长");
+        assert_eq!(stats.pending_revenue_events[1].accounted_cents, 100);
+        assert_eq!(stats.pending_revenue_events[2].accounted_cents, 0);
+        assert_eq!(
+            stats.pending_revenue_events[2]
+                .guard_details
+                .as_ref()
+                .unwrap()
+                .counted,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn guard_toasts_preserve_reported_values_without_affecting_totals() {
+        let mut stats = CollectorStats::default();
+        for event in [
+            serde_json::json!({
+                "cmd": "USER_TOAST_MSG",
+                "data": {"uid": 42, "guard_level": 3, "start_time": 123, "op_type": 3,
+                         "num": 1, "unit": "月", "price": 138000, "payflow_id": "flow-v1"}
+            }),
+            serde_json::json!({
+                "cmd": "USER_TOAST_MSG_V2",
+                "data": {
+                    "uid": 0, "sender_uinfo": {"uid": 42}, "option": {"source": 2},
+                    "guard_info": {"guard_level": 3, "start_time": 456},
+                    "pay_info": {"num": 2, "unit": "月", "price": "168000", "payflow_id": "flow-v2"}
+                }
+            }),
+            serde_json::json!({
+                "cmd": "USER_TOAST_MSG_V2",
+                "data": {"receiver_uinfo": {"uid": 42}, "pay_info": {"payflow_id": "0"}}
+            }),
+        ] {
+            parse_live_message(&mut stats, &event);
+        }
+
+        assert_eq!(stats.guard_count, 0);
+        assert_eq!(stats.guard_revenue_cents, 0);
+        assert_eq!(stats.revenue_cents, 0);
+        assert_eq!(stats.paid_user_count, 0);
+        assert_eq!(stats.interactive_user_count, 0);
+        assert_eq!(stats.pending_revenue_events.len(), 3);
+        let [old, new, incomplete] = stats.pending_revenue_events.as_slice() else {
+            unreachable!();
+        };
+        assert_eq!(old.name, "舰长");
+        assert_eq!(old.raw_price.as_deref(), Some("138000"));
+        assert_eq!(old.quantity, Some(1));
+        let old_details = old.guard_details.as_ref().unwrap();
+        assert_eq!(old_details.payflow_id.as_deref(), Some("flow-v1"));
+        assert_eq!(old_details.op_type, Some(3));
+        assert_eq!(new.uid.as_deref(), Some("42"));
+        assert_eq!(new.guard_level, Some(3));
+        assert_eq!(new.raw_price.as_deref(), Some("168000"));
+        assert_eq!(new.quantity, Some(2));
+        let new_details = new.guard_details.as_ref().unwrap();
+        assert_eq!(new_details.start_time, Some(456));
+        assert_eq!(new_details.payflow_id.as_deref(), Some("flow-v2"));
+        assert_eq!(new_details.source, Some(2));
+        assert_eq!(new_details.unit.as_deref(), Some("月"));
+        assert_eq!(new_details.counted, None);
+        assert_eq!(incomplete.uid, None);
+        assert_eq!(incomplete.raw_price, None);
+        assert_eq!(incomplete.guard_level, None);
+        assert_eq!(incomplete.guard_details.as_ref().unwrap().payflow_id, None);
     }
 
     #[test]
@@ -1830,13 +2225,396 @@ mod tests {
         write_bytes_field(8, b"gold", &mut gift);
         write_bytes_field(9, b"gift-tid", &mut gift);
         write_varint_field(10, 1700000000, &mut gift);
-        let gifts = decode_send_gift_v2(&gift_v2_payload(&gift)).expect("valid gift");
+        let pb = gift_v2_payload(&gift);
+        let gifts = decode_send_gift_v2(&pb).expect("valid gift");
         assert_eq!(gifts.len(), 1);
         assert_eq!(gifts[0].uid, 42);
         assert_eq!(gifts[0].gift_id, 1);
         assert_eq!(gifts[0].num, 2);
-        assert_eq!(gifts[0].total_coin, 200);
+        assert_eq!(gifts[0].total_coin, Some(200));
         assert_eq!(gifts[0].tid, "gift-tid");
+
+        let mut stats = CollectorStats::default();
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({
+                "cmd": "SEND_GIFT_V2", "data": {"pb": pb}
+            }),
+        );
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({
+                "cmd": "SEND_GIFT", "data": {"tid": "gift-tid"}
+            }),
+        );
+        assert_eq!(stats.pending_revenue_events.len(), 1);
+        let saved = &stats.pending_revenue_events[0];
+        assert_eq!(saved.command, "SEND_GIFT_V2");
+        assert_eq!(saved.name, "小心心");
+        assert_eq!(saved.raw_price.as_deref(), Some("100"));
+        assert_eq!(saved.accounted_cents, 20);
+    }
+
+    #[tokio::test]
+    async fn revenue_details_commit_and_retry_with_session_totals() {
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_streamer_subscription(&AddSubscription {
+                mid: "42".to_owned(),
+                name: Some("test".to_owned()),
+                avatar_url: None,
+                room_id: Some("123".to_owned()),
+                aliases: None,
+                schedule_enabled: false,
+                live_notify_enabled: false,
+                live_stats_enabled: true,
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let session = store
+            .ensure_live_session(streamer.id, "123", "test", "live", None, now, now)
+            .await
+            .unwrap();
+        let mut stats = CollectorStats::default();
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({
+                "cmd": "GUARD_BUY", "data": {"uid": 42, "guard_level": 3, "price": 1900}
+            }),
+        );
+        sqlx::query(
+            "CREATE TRIGGER reject_live_revenue BEFORE INSERT ON live_revenue_events
+                     BEGIN SELECT RAISE(ABORT, 'revenue details rejected'); END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(stats
+            .persist(&store, session.id, "collecting", "active", None)
+            .await
+            .is_err());
+        assert_eq!(stats.pending_revenue_events.len(), 1);
+        assert_eq!(
+            store
+                .get_live_session(session.id)
+                .await
+                .unwrap()
+                .revenue_cents,
+            0
+        );
+        sqlx::query("DROP TRIGGER reject_live_revenue")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        stats
+            .persist(&store, session.id, "collecting", "active", None)
+            .await
+            .unwrap();
+        assert!(stats.pending_revenue_events.is_empty());
+        parse_live_message(
+            &mut stats,
+            &serde_json::json!({
+                "cmd": "SEND_GIFT", "data": {
+                    "giftId": 1, "giftName": "免费礼物", "price": 1000, "coin_type": "silver"
+                }
+            }),
+        );
+        stats
+            .persist(&store, session.id, "complete", "finished", Some(Utc::now()))
+            .await
+            .unwrap();
+        assert!(stats.pending_revenue_events.is_empty());
+        let saved = store.get_live_session(session.id).await.unwrap();
+        assert!(saved.ended_at.is_some());
+        assert_eq!(saved.revenue_cents, 190);
+        let rows: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+            "SELECT name, uid, raw_price, accounted_cents FROM live_revenue_events
+             WHERE live_session_id = ? ORDER BY id",
+        )
+        .bind(session.id)
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "舰长".to_owned(),
+                    Some("42".to_owned()),
+                    Some("1900".to_owned()),
+                    190
+                ),
+                ("免费礼物".to_owned(), None, Some("1000".to_owned()), 0),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_revenue_survives_transitions_and_uses_event_time() {
+        use crate::models::{RevenueWindow, RevenueWindows};
+        use chrono::TimeZone;
+        use serde_json::json;
+
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_streamer_subscription(&AddSubscription {
+                mid: "42".to_owned(),
+                name: Some("test".to_owned()),
+                avatar_url: None,
+                room_id: Some("123".to_owned()),
+                aliases: None,
+                schedule_enabled: false,
+                live_notify_enabled: false,
+                live_stats_enabled: true,
+            })
+            .await
+            .unwrap();
+        let midnight = Utc.with_ymd_and_hms(2026, 12, 8, 0, 0, 0).unwrap();
+        let starts_at = midnight - chrono::Duration::minutes(20);
+        let session = store
+            .ensure_live_session(
+                streamer.id,
+                "123",
+                "test",
+                "live",
+                None,
+                starts_at,
+                starts_at,
+            )
+            .await
+            .unwrap();
+        let mut room = RoomStats::new(streamer.id, Some(&session));
+        room.stats.connection_established = true;
+        room.stats.has_connected_once = true;
+        let gift = |tid: &str, at: DateTime<Utc>| {
+            json!({"cmd": "SEND_GIFT", "data": {
+                "uid": 42, "giftId": 1, "num": 1, "price": 1000, "coin_type": "gold",
+                "tid": tid, "timestamp": at.timestamp_millis()
+            }})
+        };
+        let live_gift = gift("live-gift", starts_at);
+        parse_live_message(&mut room.stats, &live_gift);
+        room.switch(&store, None, midnight).await.unwrap();
+        assert!(room.stats.connection_established);
+        assert_eq!(
+            store.get_live_session(session.id).await.unwrap().ended_at,
+            Some(midnight)
+        );
+
+        let offline_gift = gift("offline-gift", midnight);
+        for event in [
+            live_gift,
+            offline_gift.clone(),
+            gift("previous-day", midnight - chrono::Duration::seconds(1)),
+            json!({"cmd": "DANMU_MSG", "info": [0, "hello", [42]]}),
+            json!({"cmd": "SEND_GIFT", "data": {"uid": 42, "giftId": 2, "price": 1000, "coin_type": "silver"}}),
+            json!({"cmd": "GUARD_BUY", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "timestamp": midnight.timestamp(),
+                "price": 198000, "payflow_id": "flow-a"
+            }}),
+        ] {
+            parse_live_message(&mut room.stats, &event);
+        }
+        assert_eq!(room.stats.danmaku_count, 0);
+        assert_eq!(room.stats.interactive_user_count, 0);
+        assert_eq!(room.stats.pending_revenue_events.len(), 3);
+        room.persist(&store, "collecting", "active", None)
+            .await
+            .unwrap();
+        parse_live_message(
+            &mut room.stats,
+            &json!({"cmd": "USER_TOAST_MSG_V2", "data": {
+                "sender_uinfo": {"uid": 42}, "guard_info": {"guard_level": 3},
+                "pay_info": {"num": 1, "price": 138000, "payflow_id": "flow-a"}
+            }}),
+        );
+
+        let resumes_at = midnight + chrono::Duration::minutes(20);
+        let next = store
+            .ensure_live_session(
+                streamer.id,
+                "123",
+                "test",
+                "next",
+                None,
+                resumes_at,
+                resumes_at,
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_offline_revenue BEFORE INSERT ON offline_revenue_events
+                     BEGIN SELECT RAISE(ABORT, 'offline receipts rejected'); END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(room.switch(&store, Some(&next), resumes_at).await.is_err());
+        assert!(room.session_id.is_none());
+        assert_eq!(room.stats.pending_revenue_events.len(), 1);
+        sqlx::query("DROP TRIGGER reject_offline_revenue")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        room.switch(&store, Some(&next), resumes_at).await.unwrap();
+        parse_live_message(&mut room.stats, &offline_gift);
+        assert_eq!(room.stats.revenue_cents, 0);
+        assert!(room.stats.connection_established);
+        assert_eq!(
+            store
+                .list_live_sessions(Some(streamer.id), 10)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let day = RevenueWindow {
+            from: midnight,
+            to: midnight + chrono::Duration::days(1),
+        };
+        let week = RevenueWindow {
+            from: starts_at,
+            to: day.to,
+        };
+        let summaries = store
+            .list_live_revenue_summaries(
+                RevenueWindows {
+                    day,
+                    week,
+                    month: week,
+                    year: week,
+                },
+                Some(streamer.id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summaries[0].day_cents, 13_900);
+        assert_eq!(summaries[0].week_cents, 14_100);
+        assert_eq!(summaries[0].month_cents, 14_100);
+        assert_eq!(summaries[0].year_cents, 14_100);
+        assert!(summaries[0].last_updated_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn guard_reconciliation_uses_saved_messages_across_checkpoints() {
+        use sqlx::Row;
+
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_streamer_subscription(&AddSubscription {
+                mid: "42".to_owned(),
+                name: Some("test".to_owned()),
+                avatar_url: None,
+                room_id: Some("123".to_owned()),
+                aliases: None,
+                schedule_enabled: false,
+                live_notify_enabled: false,
+                live_stats_enabled: true,
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let session = store
+            .ensure_live_session(streamer.id, "123", "test", "live", None, now, now)
+            .await
+            .unwrap();
+        let mut stats = CollectorStats::default();
+        let toast = serde_json::json!({
+            "cmd": "USER_TOAST_MSG_V2",
+            "data": {
+                "sender_uinfo": {"uid": 42}, "guard_info": {"guard_level": 3, "start_time": 2},
+                "pay_info": {"num": 1, "price": 138000, "payflow_id": "flow-a"}
+            }
+        });
+        parse_live_message(&mut stats, &toast);
+        stats
+            .persist(&store, session.id, "collecting", "active", None)
+            .await
+            .unwrap();
+
+        parse_live_message(&mut stats, &toast);
+        for event in [
+            serde_json::json!({"cmd": "GUARD_BUY", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 2,
+                "price": 198000, "payflow_id": "flow-a"
+            }}),
+            serde_json::json!({"cmd": "GUARD_BUY", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 3, "price": 1900
+            }}),
+            serde_json::json!({"cmd": "USER_TOAST_MSG", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 3, "price": 1900
+            }}),
+            serde_json::json!({"cmd": "GUARD_BUY", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 4, "price": 198000
+            }}),
+            serde_json::json!({"cmd": "USER_TOAST_MSG", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 4, "price": 168000
+            }}),
+            serde_json::json!({"cmd": "USER_TOAST_MSG", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 4, "price": 138000
+            }}),
+            serde_json::json!({"cmd": "USER_TOAST_MSG", "data": {
+                "uid": 42, "guard_level": 3, "num": 1, "start_time": 5, "price": 138000
+            }}),
+        ] {
+            parse_live_message(&mut stats, &event);
+        }
+        stats
+            .persist(&store, session.id, "complete", "finished", Some(Utc::now()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_live_session(session.id)
+                .await
+                .unwrap()
+                .revenue_cents,
+            39_790
+        );
+
+        let rows = sqlx::query(include_str!("store/guard-reconciliation.sql"))
+            .bind(session.id)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+        let statuses: Vec<String> = rows.iter().map(|row| row.get("match_status")).collect();
+        assert_eq!(
+            statuses,
+            [
+                "matched_payflow",
+                "same_payflow_repeat",
+                "matched_payflow",
+                "matched_exact_start",
+                "matched_exact_start",
+                "ambiguous",
+                "ambiguous",
+                "ambiguous",
+                "unmatched",
+            ]
+        );
+        assert_eq!(
+            rows[0]
+                .get::<Option<String>, _>("paired_raw_price")
+                .as_deref(),
+            Some("198000")
+        );
+        assert_eq!(
+            rows[2]
+                .get::<Option<String>, _>("paired_raw_price")
+                .as_deref(),
+            Some("138000")
+        );
+        assert_eq!(rows[5].get::<i64, _>("candidate_count"), 2);
+        assert_eq!(rows[5].get::<Option<i64>, _>("paired_event_id"), None);
+        let sessions = store
+            .list_live_sessions(Some(streamer.id), 10)
+            .await
+            .unwrap();
+        assert_eq!(sessions[0].guard_revenue_cents, 33_790);
+        assert_eq!(sessions[0].revenue_cents, 33_790);
     }
 
     #[test]
@@ -1862,7 +2640,7 @@ mod tests {
     async fn only_a_resumed_session_starts_out_degraded() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_subscription(&AddSubscription {
+            .add_streamer_subscription(&AddSubscription {
                 mid: "672328094".to_owned(),
                 name: Some("直播完整度测试".to_owned()),
                 avatar_url: None,
@@ -1937,7 +2715,7 @@ mod tests {
             std::env::var("OSHICAL_LIVE_SMOKE_ROOM").unwrap_or_else(|_| "22637261".to_owned());
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_subscription(&AddSubscription {
+            .add_streamer_subscription(&AddSubscription {
                 mid: "672342685".to_owned(),
                 name: Some("直播统计冒烟测试".to_owned()),
                 avatar_url: None,
@@ -1967,7 +2745,17 @@ mod tests {
             .and_then(|value| value.parse().ok());
         let bili = Arc::new(BilibiliClient::new_with_proxy(None, proxy_port).expect("bili"));
         let manager = LiveStatsManager::default();
-        manager.start(store.clone(), bili, session.clone()).await;
+        manager
+            .monitor(
+                store.clone(),
+                bili,
+                streamer.id,
+                &room_id,
+                Some(&session),
+                now,
+            )
+            .await
+            .expect("collector");
         tokio::time::sleep(Duration::from_secs(15)).await;
         manager.stop(streamer.id, Utc::now()).await;
         let saved = store.get_live_session(session.id).await.expect("saved");

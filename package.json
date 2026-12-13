@@ -1,12 +1,14 @@
 {
   "name": "oshical",
   "private": true,
-  "version": "0.3.6",
+  "version": "0.4.2-beta.3",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
+    "dev:webapp": "vite --config vite.web.config.ts",
     "build:web": "tsc -b && vite build",
+    "build:webapp": "tsc -b && vite build --config vite.web.config.ts",
     "build:core": "cargo build -p oshical-core",
     "build:server": "cargo build -p oshical-server",
     "build:desktop": "tauri build",
@@ -16,7 +18,7 @@
     "dev:desktop": "tauri dev",
     "dev:server": "cargo run -p oshical-server",
     "test": "cargo test --workspace",
-    "test:web": "node --experimental-strip-types --test scripts/live-schedule.test.ts scripts/server-url.test.ts scripts/github-mirror.test.ts scripts/fan-history.test.ts scripts/timeline-layout.test.ts scripts/fertility.test.ts scripts/updater-agent.test.ts scripts/platform.test.ts",
+    "test:web": "node --experimental-strip-types --test scripts/live-schedule.test.ts scripts/revenue.test.ts scripts/server-url.test.ts scripts/github-mirror.test.ts scripts/fan-history.test.ts scripts/timeline-layout.test.ts scripts/fertility.test.ts scripts/updater-agent.test.ts scripts/platform.test.ts",
     "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && tsc -b --pretty false",
     "version:set": "node scripts/set-version.mjs"
   },

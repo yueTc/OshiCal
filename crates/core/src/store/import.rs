@@ -1550,7 +1550,7 @@ mod tests {
 
     async fn seed(store: &SqliteStore, mid: &str, name: &str) -> Streamer {
         store
-            .add_subscription(&AddSubscription {
+            .add_streamer_subscription(&AddSubscription {
                 mid: mid.into(),
                 name: Some(name.into()),
                 avatar_url: None,

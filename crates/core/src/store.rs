@@ -8,26 +8,67 @@ mod sync_feed;
 use sync_feed::SyncActor;
 pub use sync_feed::{SyncPrunePolicy, SYNC_SCHEMA_VERSION};
 
+// 多用户网页端的存储层：用户与会话、目录与订阅、申请与审计、公告与反馈、事务共享写。
+// 这些模块只由 `initialize` 挂载一次，方法全部实现为 `impl SqliteStore`。
+mod web_applications;
+mod web_audit;
+mod web_auth;
+mod web_catalog;
+mod web_content;
+mod web_notify;
+mod web_schedule;
+mod web_tx;
+
+pub use web_audit::AuditVerification;
+pub use web_content::{AiCredentialPatch, NewAiCredential};
+
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{QueryBuilder, Row, SqliteConnection, SqlitePool};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AddSubscription, ClientSyncState, DynamicPost, FanSnapshot, HealthState, LinkedAccount,
-    LiveSession, LiveSessionStats, LiveSnapshot, LiveStatus, NewSchedule, NewWeeklyScheduleRule,
-    Schedule, SourceSuppression, Streamer, SyncMutation, UpdateSchedule, UpdateSubscription,
-    UpdateWeeklyScheduleRule, WeeklyScheduleRule,
+    LiveRevenueSummary, LiveSession, LiveSessionStats, LiveSnapshot, LiveStatus, NewSchedule,
+    NewWeeklyScheduleRule, RevenueWindows, Schedule, SourceSuppression, Streamer, SyncMutation,
+    UpdateSchedule, UpdateSubscription, UpdateWeeklyScheduleRule, WeeklyScheduleRule,
 };
 use crate::settings::SETTING_KEYS;
 
 /// 断流重开的合并窗口：同一房间在这个间隔内重新开播，算作同一场直播的一段，而不是新的一场。
 /// 观测到的真实断流重开间隔在 45 秒到 3 分钟量级，留 10 分钟余量。
 const LIVE_SESSION_MERGE_MINUTES: i64 = 10;
+
+pub(crate) struct LiveRevenueEvent {
+    pub command: &'static str,
+    pub captured_at: DateTime<Utc>,
+    pub occurred_at: Option<DateTime<Utc>>,
+    pub name: String,
+    pub uid: Option<String>,
+    pub quantity: Option<i64>,
+    pub raw_price: Option<String>,
+    pub raw_total_coin: Option<i64>,
+    pub coin_type: Option<String>,
+    pub gift_id: Option<i64>,
+    pub guard_level: Option<i64>,
+    pub accounted_cents: i64,
+    pub guard_details: Option<GuardRevenueDetails>,
+}
+
+pub(crate) struct GuardRevenueDetails {
+    pub start_time: Option<i64>,
+    pub timestamp: Option<i64>,
+    pub payflow_id: Option<String>,
+    pub source: Option<i64>,
+    pub op_type: Option<i64>,
+    pub unit: Option<String>,
+    pub counted: Option<bool>,
+}
 
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -109,6 +150,57 @@ ON live_sessions(streamer_id, started_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_live_sessions_room_started
 ON live_sessions(room_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS live_revenue_events (
+    id INTEGER PRIMARY KEY,
+    live_session_id INTEGER NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+    command TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    name TEXT NOT NULL,
+    uid TEXT,
+    quantity INTEGER,
+    raw_price TEXT,
+    raw_total_coin INTEGER,
+    coin_type TEXT,
+    gift_id INTEGER,
+    guard_level INTEGER,
+    accounted_cents INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_live_revenue_events_session
+ON live_revenue_events(live_session_id, id);
+
+CREATE TABLE IF NOT EXISTS offline_revenue_events (
+    id INTEGER PRIMARY KEY,
+    streamer_id INTEGER NOT NULL REFERENCES streamers(id) ON DELETE CASCADE,
+    event_at_us INTEGER NOT NULL,
+    command TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    name TEXT NOT NULL,
+    uid TEXT,
+    quantity INTEGER,
+    raw_price TEXT,
+    raw_total_coin INTEGER,
+    coin_type TEXT,
+    gift_id INTEGER,
+    guard_level INTEGER,
+    accounted_cents INTEGER NOT NULL,
+    guard_start_time INTEGER,
+    platform_timestamp INTEGER,
+    payflow_id TEXT,
+    guard_source INTEGER,
+    guard_op_type INTEGER,
+    guard_unit TEXT,
+    guard_counted INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_offline_revenue_events_time
+ON offline_revenue_events(event_at_us, streamer_id) WHERE accounted_cents > 0;
+
+CREATE INDEX IF NOT EXISTS idx_offline_revenue_guard_streamer
+ON offline_revenue_events(streamer_id)
+WHERE command IN ('GUARD_BUY', 'USER_TOAST_MSG', 'USER_TOAST_MSG_V2');
+
 CREATE TABLE IF NOT EXISTS linked_accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     streamer_id INTEGER NOT NULL REFERENCES streamers(id) ON DELETE CASCADE,
@@ -130,6 +222,7 @@ CREATE TABLE IF NOT EXISTS dynamic_posts (
     source_url TEXT NOT NULL,
     raw_kind TEXT NOT NULL,
     reserve_json TEXT,
+    processing_json TEXT,
     fetched_at TEXT NOT NULL
 );
 
@@ -450,6 +543,22 @@ struct LiveSessionRow {
     revision: i64,
 }
 #[derive(Debug, sqlx::FromRow)]
+struct LiveRevenueStreamerRow {
+    id: i64,
+    name: String,
+    avatar_url: String,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct LiveRevenueSessionRow {
+    id: i64,
+    streamer_id: i64,
+    started_at: String,
+    updated_at: String,
+    revenue_cents: i64,
+    guard_revenue_cents: i64,
+}
+#[derive(Debug, sqlx::FromRow)]
 struct SyncMutationRow {
     mutation_id: String,
     operation: String,
@@ -505,7 +614,39 @@ impl SqliteStore {
     async fn initialize(pool: SqlitePool) -> AppResult<Self> {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
+        let post_columns = sqlx::query("PRAGMA table_info(dynamic_posts)")
+            .fetch_all(&mut *tx)
+            .await?;
+        if !post_columns
+            .iter()
+            .any(|row| row.get::<String, _>("name") == "processing_json")
+        {
+            sqlx::query("ALTER TABLE dynamic_posts ADD COLUMN processing_json TEXT")
+                .execute(&mut *tx)
+                .await?;
+        }
+        let revenue_columns = sqlx::query("PRAGMA table_info(live_revenue_events)")
+            .fetch_all(&mut *tx)
+            .await?;
+        for (name, kind) in [
+            ("guard_start_time", "INTEGER"),
+            ("platform_timestamp", "INTEGER"),
+            ("payflow_id", "TEXT"),
+            ("guard_source", "INTEGER"),
+            ("guard_op_type", "INTEGER"),
+            ("guard_unit", "TEXT"),
+            ("guard_counted", "INTEGER"),
+        ] {
+            if !revenue_columns
+                .iter()
+                .any(|row| row.get::<String, _>("name") == name)
+            {
+                let sql = format!("ALTER TABLE live_revenue_events ADD COLUMN {name} {kind}");
+                sqlx::query(&sql).execute(&mut *tx).await?;
+            }
+        }
         sync_feed::initialize_sync_feed(&mut tx).await?;
+        crate::web::schema::initialize_web(&mut tx).await?;
         let columns = sqlx::query("PRAGMA table_info(sync_queue)")
             .fetch_all(&mut *tx)
             .await?;
@@ -709,6 +850,18 @@ impl SqliteStore {
         }
     }
 
+    pub(crate) async fn live_collection_settings(
+        &self,
+        streamer_id: i64,
+    ) -> AppResult<Option<(Option<String>, bool)>> {
+        Ok(
+            sqlx::query_as("SELECT room_id, live_stats_enabled FROM streamers WHERE id = ?")
+                .bind(streamer_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
     async fn map_streamers(&self, rows: Vec<StreamerRow>) -> AppResult<Vec<Streamer>> {
         let link_rows = sqlx::query(
             "SELECT id, streamer_id, mid, name, avatar_url, revision, created_at
@@ -765,7 +918,7 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn add_subscription(&self, input: &AddSubscription) -> AppResult<Streamer> {
+    pub async fn add_streamer_subscription(&self, input: &AddSubscription) -> AppResult<Streamer> {
         validate_mid(&input.mid)?;
         let name = input
             .name
@@ -943,7 +1096,7 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn update_subscription(
+    pub async fn update_streamer_subscription(
         &self,
         id: i64,
         update: &UpdateSubscription,
@@ -1217,6 +1370,26 @@ impl SqliteStore {
     }
 
     pub async fn save_dynamic_post(&self, post: &DynamicPost) -> AppResult<()> {
+        self.save_dynamic_post_with_state(post, Utc::now(), None)
+            .await
+    }
+
+    pub(crate) async fn dynamic_post_state(&self, id: &str) -> AppResult<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT processing_json FROM dynamic_posts WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten(),
+        )
+    }
+
+    pub(crate) async fn save_dynamic_post_with_state(
+        &self,
+        post: &DynamicPost,
+        fetched_at: DateTime<Utc>,
+        state: Option<&str>,
+    ) -> AppResult<()> {
         let images = serde_json::to_string(&post.images)?;
         let reserve = post
             .reserve
@@ -1226,13 +1399,18 @@ impl SqliteStore {
         sqlx::query(
             "INSERT INTO dynamic_posts
                 (id, author_mid, author_name, published_at, text, images_json, source_url, raw_kind,
-                 reserve_json, fetched_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 reserve_json, fetched_at, processing_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
+                author_mid = excluded.author_mid,
                 author_name = excluded.author_name,
+                published_at = excluded.published_at,
                 text = excluded.text,
                 images_json = excluded.images_json,
+                source_url = excluded.source_url,
+                raw_kind = excluded.raw_kind,
                 reserve_json = excluded.reserve_json,
+                processing_json = excluded.processing_json,
                 fetched_at = excluded.fetched_at",
         )
         .bind(&post.id)
@@ -1244,7 +1422,8 @@ impl SqliteStore {
         .bind(&post.source_url)
         .bind(&post.raw_kind)
         .bind(reserve)
-        .bind(Utc::now().to_rfc3339())
+        .bind(fetched_at.to_rfc3339())
+        .bind(state)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1792,6 +1971,17 @@ impl SqliteStore {
         .await?;
         rows.into_iter().map(map_schedule).collect()
     }
+    /// 返回某条日程所属的主播 id；日程不存在时返回 `None`。
+    /// 网页端用它做「主播级维护授权」判定：只有该主播的活跃维护员才能改这条日程。
+    pub async fn schedule_streamer_id(&self, schedule_id: i64) -> AppResult<Option<i64>> {
+        let streamer_id: Option<i64> =
+            sqlx::query_scalar("SELECT streamer_id FROM schedules WHERE id = ?1")
+                .bind(schedule_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(streamer_id)
+    }
+
     async fn get_schedule_on(
         &self,
         conn: &mut sqlx::SqliteConnection,
@@ -3092,6 +3282,7 @@ impl SqliteStore {
         limit: i64,
     ) -> AppResult<Vec<LiveSession>> {
         let limit = limit.clamp(1, 200);
+        let mut tx = self.pool.begin().await?;
         let rows = if let Some(streamer_id) = streamer_id {
             sqlx::query_as::<_, LiveSessionRow>(
                 "SELECT id, streamer_id, streamer_name, room_id, title, cover_url, started_at, ended_at,
@@ -3105,7 +3296,7 @@ impl SqliteStore {
             )
             .bind(streamer_id)
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?
         } else {
             sqlx::query_as::<_, LiveSessionRow>(
@@ -3118,16 +3309,273 @@ impl SqliteStore {
                  FROM live_sessions ORDER BY started_at DESC LIMIT ?",
             )
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?
         };
-        rows.into_iter().map(map_live_session).collect()
+        let mut sessions = rows
+            .into_iter()
+            .map(map_live_session)
+            .collect::<AppResult<Vec<_>>>()?;
+        Self::apply_guard_reconciliation(&mut tx, &mut sessions).await?;
+        tx.commit().await?;
+        Ok(sessions)
+    }
+
+    pub async fn list_live_revenue_summaries(
+        &self,
+        windows: RevenueWindows,
+        streamer_id: Option<i64>,
+    ) -> AppResult<Vec<LiveRevenueSummary>> {
+        if !windows.is_valid() {
+            return Err(AppError::validation("收入统计区间的起点必须早于终点"));
+        }
+        // 周、月窗口可能独立选择，先取所有区间的并集边界，再逐周期归入。
+        let (join_from, join_to) = windows.join_bounds();
+        let mut tx = self.pool.begin().await?;
+        let streamers = sqlx::query_as::<_, LiveRevenueStreamerRow>(
+            "SELECT id, name, avatar_url
+             FROM streamers
+             WHERE (? IS NULL OR id = ?)
+             ORDER BY sort_order, name COLLATE NOCASE, id",
+        )
+        .bind(streamer_id)
+        .bind(streamer_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let session_rows = sqlx::query_as::<_, LiveRevenueSessionRow>(
+            "SELECT id, streamer_id, started_at, updated_at, revenue_cents, guard_revenue_cents
+             FROM live_sessions
+             WHERE julianday(started_at) >= julianday(?)
+               AND julianday(started_at) < julianday(?)
+               AND (? IS NULL OR streamer_id = ?)",
+        )
+        .bind(join_from.to_rfc3339())
+        .bind(join_to.to_rfc3339())
+        .bind(streamer_id)
+        .bind(streamer_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let reconciliation_ids: Vec<_> = session_rows
+            .iter()
+            .filter(|row| row.guard_revenue_cents > 0)
+            .map(|row| row.id)
+            .collect();
+        let differences =
+            Self::guard_reconciliation_adjustments(&mut tx, &reconciliation_ids).await?;
+        let mut summaries: Vec<_> = streamers
+            .into_iter()
+            .map(|streamer| LiveRevenueSummary {
+                streamer_id: streamer.id,
+                streamer_name: streamer.name,
+                avatar_url: streamer.avatar_url,
+                day_cents: 0,
+                week_cents: 0,
+                month_cents: 0,
+                year_cents: 0,
+                last_updated_at: None,
+            })
+            .collect();
+        let indexes: HashMap<_, _> = summaries
+            .iter()
+            .enumerate()
+            .map(|(index, summary)| (summary.streamer_id, index))
+            .collect();
+        for row in session_rows {
+            let Some(index) = indexes.get(&row.streamer_id).copied() else {
+                continue;
+            };
+            let started_at = parse_ts(&row.started_at)?;
+            let updated_at = parse_ts(&row.updated_at)?;
+            let (_, revenue_cents) = Self::reconciled_revenue(
+                row.revenue_cents,
+                row.guard_revenue_cents,
+                differences.get(&row.id).copied(),
+            );
+            let summary = &mut summaries[index];
+            let mut included = false;
+            if windows.day.contains(started_at) {
+                summary.day_cents = summary
+                    .day_cents
+                    .checked_add(revenue_cents)
+                    .ok_or_else(|| AppError::validation("单日收入汇总金额溢出"))?;
+                included = true;
+            }
+            if windows.week.contains(started_at) {
+                summary.week_cents = summary
+                    .week_cents
+                    .checked_add(revenue_cents)
+                    .ok_or_else(|| AppError::validation("周收入汇总金额溢出"))?;
+                included = true;
+            }
+            if windows.month.contains(started_at) {
+                summary.month_cents = summary
+                    .month_cents
+                    .checked_add(revenue_cents)
+                    .ok_or_else(|| AppError::validation("月收入汇总金额溢出"))?;
+                included = true;
+            }
+            if windows.year.contains(started_at) {
+                summary.year_cents = summary
+                    .year_cents
+                    .checked_add(revenue_cents)
+                    .ok_or_else(|| AppError::validation("年收入汇总金额溢出"))?;
+                included = true;
+            }
+            if included
+                && summary
+                    .last_updated_at
+                    .as_ref()
+                    .is_none_or(|current| &updated_at > current)
+            {
+                summary.last_updated_at = Some(updated_at);
+            }
+        }
+        Self::add_offline_revenue(&mut tx, &windows, &mut summaries, &indexes).await?;
+        tx.commit().await?;
+        for summary in &mut summaries {
+            summary.day_cents = summary.day_cents.max(0);
+            summary.week_cents = summary.week_cents.max(0);
+            summary.month_cents = summary.month_cents.max(0);
+            summary.year_cents = summary.year_cents.max(0);
+        }
+        Ok(summaries)
+    }
+
+    async fn add_offline_revenue(
+        connection: &mut SqliteConnection,
+        windows: &RevenueWindows,
+        summaries: &mut [LiveRevenueSummary],
+        indexes: &HashMap<i64, usize>,
+    ) -> AppResult<()> {
+        // The receipt matcher uses its session column as a partition key. Offline
+        // receipts share a partition per streamer, including across midnight.
+        const OFFLINE_TOTALS: &str = concat!(
+            "WITH amounts AS (
+                 SELECT streamer_id, event_at_us, accounted_cents, captured_at, id, command
+                 FROM offline_revenue_events
+                 WHERE accounted_cents > 0 AND event_at_us >= ?10 AND event_at_us < ?11
+                   AND streamer_id IN (SELECT value FROM json_each(?1))
+             ), live_revenue_events AS (
+                 SELECT streamer_id AS live_session_id, * FROM offline_revenue_events
+                 WHERE command IN ('GUARD_BUY', 'USER_TOAST_MSG', 'USER_TOAST_MSG_V2')
+                   AND streamer_id IN (SELECT streamer_id FROM amounts WHERE command = 'GUARD_BUY')
+             ), adjustments AS (
+                 SELECT id, adjustment_cents FROM (",
+            include_str!("store/guard-reconciliation.sql"),
+            ") WHERE adjustment_cents <> 0
+             )
+             SELECT streamer_id,
+                    SUM(CASE WHEN event_at_us >= ?2 AND event_at_us < ?3 THEN cents ELSE 0 END),
+                    SUM(CASE WHEN event_at_us >= ?4 AND event_at_us < ?5 THEN cents ELSE 0 END),
+                    SUM(CASE WHEN event_at_us >= ?6 AND event_at_us < ?7 THEN cents ELSE 0 END),
+                    SUM(CASE WHEN event_at_us >= ?8 AND event_at_us < ?9 THEN cents ELSE 0 END),
+                    MAX(captured_at)
+             FROM (SELECT e.*, e.accounted_cents + COALESCE(a.adjustment_cents, 0) AS cents
+                   FROM amounts e LEFT JOIN adjustments a ON a.id = e.id)
+             WHERE (event_at_us >= ?2 AND event_at_us < ?3)
+                OR (event_at_us >= ?4 AND event_at_us < ?5)
+                OR (event_at_us >= ?6 AND event_at_us < ?7)
+                OR (event_at_us >= ?8 AND event_at_us < ?9)
+             GROUP BY streamer_id"
+        );
+        let (from, to) = windows.join_bounds();
+        let mut query = sqlx::query_as::<_, (i64, i64, i64, i64, i64, String)>(OFFLINE_TOTALS)
+            .bind(json!(indexes.keys().copied().collect::<Vec<_>>()).to_string());
+        for window in [&windows.day, &windows.week, &windows.month, &windows.year] {
+            query = query
+                .bind(window.from.timestamp_micros())
+                .bind(window.to.timestamp_micros());
+        }
+        let rows = query
+            .bind(from.timestamp_micros())
+            .bind(to.timestamp_micros())
+            .fetch_all(connection)
+            .await?;
+        for (streamer_id, day, week, month, year, updated_at) in rows {
+            let summary = &mut summaries[indexes[&streamer_id]];
+            for (total, cents) in [
+                (&mut summary.day_cents, day),
+                (&mut summary.week_cents, week),
+                (&mut summary.month_cents, month),
+                (&mut summary.year_cents, year),
+            ] {
+                *total = total
+                    .checked_add(cents)
+                    .ok_or_else(|| AppError::validation("收入汇总金额溢出"))?;
+            }
+            summary.last_updated_at = summary.last_updated_at.max(Some(parse_ts(&updated_at)?));
+        }
+        Ok(())
+    }
+
+    async fn guard_reconciliation_adjustments(
+        connection: &mut SqliteConnection,
+        ids: &[i64],
+    ) -> AppResult<HashMap<i64, i128>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        // Read within the session query's snapshot so the stored totals and
+        // their receipts always reflect the same collector flush.
+        const ADJUSTMENTS: &str = concat!(
+            "SELECT live_session_id, adjustment_cents FROM (",
+            include_str!("store/guard-reconciliation.sql"),
+            ") WHERE adjustment_cents <> 0"
+        );
+        let rows = sqlx::query_as::<_, (i64, i64)>(ADJUSTMENTS)
+            .bind(json!(ids).to_string())
+            .fetch_all(connection)
+            .await?;
+        let mut differences = std::collections::HashMap::<i64, i128>::new();
+        for (id, cents) in rows {
+            *differences.entry(id).or_default() += i128::from(cents);
+        }
+        Ok(differences)
+    }
+
+    async fn apply_guard_reconciliation(
+        connection: &mut SqliteConnection,
+        sessions: &mut [LiveSession],
+    ) -> AppResult<()> {
+        let ids: Vec<_> = sessions
+            .iter()
+            .filter(|session| session.guard_revenue_cents > 0)
+            .map(|session| session.id)
+            .collect();
+        let differences = Self::guard_reconciliation_adjustments(connection, &ids).await?;
+        for session in sessions {
+            (session.guard_revenue_cents, session.revenue_cents) = Self::reconciled_revenue(
+                session.revenue_cents,
+                session.guard_revenue_cents,
+                differences.get(&session.id).copied(),
+            );
+        }
+        Ok(())
+    }
+
+    fn reconciled_revenue(
+        revenue_cents: i64,
+        guard_revenue_cents: i64,
+        difference: Option<i128>,
+    ) -> (i64, i64) {
+        if let Some(difference) = difference {
+            let guard = i64::try_from(i128::from(guard_revenue_cents) + difference);
+            let total = i64::try_from(i128::from(revenue_cents) + difference);
+            if let (Ok(guard), Ok(total)) = (guard, total) {
+                if guard >= 0 && total >= guard {
+                    return (guard, total);
+                }
+            }
+        }
+        (guard_revenue_cents, revenue_cents)
     }
 
     pub async fn find_live_session_for_schedule(
         &self,
         schedule_id: i64,
     ) -> AppResult<Option<LiveSession>> {
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query_as::<_, LiveSessionRow>(
             "SELECT ls.id, ls.streamer_id, ls.streamer_name, ls.room_id, ls.title, ls.cover_url,
                     ls.started_at, ls.ended_at, ls.duration_seconds, ls.peak_online, ls.peak_high_energy, ls.avg_online,
@@ -3145,15 +3593,28 @@ impl SqliteStore {
              LIMIT 1",
         )
         .bind(schedule_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        row.map(map_live_session).transpose()
+        let mut session = row.map(map_live_session).transpose()?;
+        Self::apply_guard_reconciliation(&mut tx, session.as_mut_slice()).await?;
+        tx.commit().await?;
+        Ok(session)
     }
 
     pub async fn update_live_session_stats(
         &self,
         id: i64,
         stats: &LiveSessionStats,
+    ) -> AppResult<()> {
+        self.update_live_session_stats_with_revenue(id, stats, &[])
+            .await
+    }
+
+    pub(crate) async fn update_live_session_stats_with_revenue(
+        &self,
+        id: i64,
+        stats: &LiveSessionStats,
+        events: &[LiveRevenueEvent],
     ) -> AppResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let updated = sqlx::query(
@@ -3184,8 +3645,13 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() > 0 {
+            Self::insert_live_revenue_events(&mut tx, id, events).await?;
             self.emit_live_session_change(&mut tx, id, "upsert", SyncActor::collector())
                 .await?;
+        } else if !events.is_empty() {
+            return Err(AppError::not_found(format!(
+                "待写入营收明细的直播场次 {id} 已关闭或删除"
+            )));
         }
         tx.commit().await?;
         Ok(())
@@ -3196,6 +3662,17 @@ impl SqliteStore {
         id: i64,
         ended_at: DateTime<Utc>,
         stats: &LiveSessionStats,
+    ) -> AppResult<()> {
+        self.finish_live_session_with_revenue(id, ended_at, stats, &[])
+            .await
+    }
+
+    pub(crate) async fn finish_live_session_with_revenue(
+        &self,
+        id: i64,
+        ended_at: DateTime<Utc>,
+        stats: &LiveSessionStats,
+        events: &[LiveRevenueEvent],
     ) -> AppResult<()> {
         let ended = ended_at.to_rfc3339();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -3230,12 +3707,93 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() > 0 {
+            Self::insert_live_revenue_events(&mut tx, id, events).await?;
             self.emit_live_session_change(&mut tx, id, "upsert", SyncActor::collector())
                 .await?;
+        } else if !events.is_empty() {
+            return Err(AppError::not_found(format!(
+                "待写入营收明细的直播场次 {id} 已关闭或删除"
+            )));
         }
         tx.commit().await?;
         Ok(())
     }
+
+    async fn insert_live_revenue_events(
+        conn: &mut SqliteConnection,
+        session_id: i64,
+        events: &[LiveRevenueEvent],
+    ) -> AppResult<()> {
+        Self::insert_revenue_events(conn, session_id, false, events).await
+    }
+
+    pub(crate) async fn save_offline_revenue(
+        &self,
+        streamer_id: i64,
+        events: &[LiveRevenueEvent],
+    ) -> AppResult<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::insert_revenue_events(&mut tx, streamer_id, true, events).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_revenue_events(
+        conn: &mut SqliteConnection,
+        owner_id: i64,
+        offline: bool,
+        events: &[LiveRevenueEvent],
+    ) -> AppResult<()> {
+        // At most 20 parameters per row, below SQLite's classic 999 limit.
+        for chunk in events.chunks(49) {
+            let mut query = QueryBuilder::<sqlx::Sqlite>::new(if offline {
+                "INSERT INTO offline_revenue_events (streamer_id, event_at_us, "
+            } else {
+                "INSERT INTO live_revenue_events (live_session_id, "
+            });
+            query.push(
+                "command, captured_at, name, uid, quantity, raw_price, raw_total_coin,
+                 coin_type, gift_id, guard_level, accounted_cents, guard_start_time,
+                 platform_timestamp, payflow_id, guard_source, guard_op_type, guard_unit, guard_counted) ",
+            );
+            query.push_values(chunk, |mut row, event| {
+                let guard = event.guard_details.as_ref();
+                row.push_bind(owner_id);
+                if offline {
+                    row.push_bind(
+                        event
+                            .occurred_at
+                            .unwrap_or(event.captured_at)
+                            .timestamp_micros(),
+                    );
+                }
+                row.push_bind(event.command)
+                    .push_bind(event.captured_at.to_rfc3339())
+                    .push_bind(event.name.as_str())
+                    .push_bind(event.uid.as_deref())
+                    .push_bind(event.quantity)
+                    .push_bind(event.raw_price.as_deref())
+                    .push_bind(event.raw_total_coin)
+                    .push_bind(event.coin_type.as_deref())
+                    .push_bind(event.gift_id)
+                    .push_bind(event.guard_level)
+                    .push_bind(event.accounted_cents)
+                    .push_bind(guard.and_then(|guard| guard.start_time))
+                    .push_bind(guard.and_then(|guard| guard.timestamp))
+                    .push_bind(guard.and_then(|guard| guard.payflow_id.as_deref()))
+                    .push_bind(guard.and_then(|guard| guard.source))
+                    .push_bind(guard.and_then(|guard| guard.op_type))
+                    .push_bind(guard.and_then(|guard| guard.unit.as_deref()))
+                    .push_bind(guard.and_then(|guard| guard.counted));
+            });
+            query.build().persistent(false).execute(&mut *conn).await?;
+        }
+        Ok(())
+    }
+
     pub async fn latest_open_live_session(
         &self,
         streamer_id: i64,
@@ -3851,8 +4409,16 @@ fn ensure_setting_key_allowed(key: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::RevenueWindow;
     use crate::settings::{load_settings, save_settings, AppSettings, DataMode};
     use chrono::Duration;
+
+    fn revenue_window(from: &str, to: &str) -> RevenueWindow {
+        RevenueWindow {
+            from: test_time(from),
+            to: test_time(to),
+        }
+    }
 
     fn add_input(mid: &str, name: &str) -> AddSubscription {
         AddSubscription {
@@ -3888,6 +4454,65 @@ mod tests {
         }
     }
 
+    fn test_time(value: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(value)
+            .expect("valid test timestamp")
+            .with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn dynamic_processing_migrates_cached_posts_without_marking_them_successful() {
+        let store = SqliteStore::in_memory().await.expect("db");
+        sqlx::query("ALTER TABLE dynamic_posts DROP COLUMN processing_json")
+            .execute(store.pool())
+            .await
+            .expect("old schema");
+        sqlx::query(
+            "INSERT INTO dynamic_posts
+             (id, author_mid, author_name, published_at, text, images_json, source_url, raw_kind, fetched_at)
+             VALUES ('old', '100', 'name', '2026-12-12', 'cached', '[]', '', 'word', '2026-12-13')",
+        )
+        .execute(store.pool())
+        .await
+        .expect("old cache");
+        let store = SqliteStore::initialize(store.pool().clone())
+            .await
+            .expect("migrate");
+        assert_eq!(store.dynamic_post_state("old").await.unwrap(), None);
+        let text: String = sqlx::query_scalar("SELECT text FROM dynamic_posts WHERE id = 'old'")
+            .fetch_one(store.pool())
+            .await
+            .expect("preserved post");
+        assert_eq!(text, "cached");
+    }
+
+    async fn insert_live_revenue_session(
+        store: &SqliteStore,
+        streamer_id: i64,
+        streamer_name: &str,
+        room_id: &str,
+        started_at: DateTime<Utc>,
+        revenue_cents: i64,
+    ) {
+        let timestamp = started_at.to_rfc3339();
+        sqlx::query(
+            "INSERT INTO live_sessions
+             (streamer_id, streamer_name, room_id, title, started_at, revenue_cents,
+              data_quality, collector_state, created_at, updated_at)
+             VALUES (?, ?, ?, '收入测试直播', ?, ?, 'complete', 'finished', ?, ?)",
+        )
+        .bind(streamer_id)
+        .bind(streamer_name)
+        .bind(room_id)
+        .bind(&timestamp)
+        .bind(revenue_cents)
+        .bind(&timestamp)
+        .bind(&timestamp)
+        .execute(store.pool())
+        .await
+        .expect("insert live revenue session");
+    }
+
     async fn remove_test_directory_when_released(path: &Path) {
         let mut last_error = None;
         for _ in 0..20 {
@@ -3906,11 +4531,11 @@ mod tests {
     async fn subscription_is_idempotent() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_subscription(&add_input("100", "主播A"))
+            .add_streamer_subscription(&add_input("100", "主播A"))
             .await
             .expect("first");
         let second = store
-            .add_subscription(&add_input("100", "主播A改名"))
+            .add_streamer_subscription(&add_input("100", "主播A改名"))
             .await
             .expect("second");
         let list = store.list_streamers().await.expect("list");
@@ -3924,7 +4549,7 @@ mod tests {
     async fn fan_snapshots_update_current_count_and_do_not_regress_on_old_samples() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&add_input("300", "粉丝主播"))
+            .add_streamer_subscription(&add_input("300", "粉丝主播"))
             .await
             .expect("streamer");
         assert_eq!(streamer.fans, None);
@@ -3956,7 +4581,7 @@ mod tests {
     async fn repair_clears_reservation_room_urls_that_belong_to_someone_else() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&add_input("672342685", "乃琳Queen"))
+            .add_streamer_subscription(&add_input("672342685", "乃琳Queen"))
             .await
             .expect("streamer");
         sqlx::query("UPDATE streamers SET room_id = ?, live_url = ? WHERE id = ?")
@@ -4022,7 +4647,7 @@ mod tests {
 
         let store = SqliteStore::connect(&database).await.expect("db");
         let streamer = store
-            .add_subscription(&add_input("104", "备份主播"))
+            .add_streamer_subscription(&add_input("104", "备份主播"))
             .await
             .expect("add");
         let start = Utc::now() + Duration::days(1);
@@ -4071,11 +4696,11 @@ mod tests {
     async fn subscription_toggles_and_links_round_trip() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&add_input("101", "主播B"))
+            .add_streamer_subscription(&add_input("101", "主播B"))
             .await
             .expect("add");
         store
-            .update_subscription(
+            .update_streamer_subscription(
                 streamer.id,
                 &UpdateSubscription {
                     schedule_enabled: Some(false),
@@ -4097,7 +4722,7 @@ mod tests {
         assert_eq!(loaded.linked_accounts.len(), 1);
 
         let partially_updated = store
-            .update_subscription(
+            .update_streamer_subscription(
                 streamer.id,
                 &UpdateSubscription {
                     live_stats_enabled: Some(true),
@@ -4116,15 +4741,15 @@ mod tests {
     async fn streamer_reorder_persists_and_requires_the_complete_set() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_subscription(&add_input("107", "主播甲"))
+            .add_streamer_subscription(&add_input("107", "主播甲"))
             .await
             .expect("first");
         let second = store
-            .add_subscription(&add_input("108", "主播乙"))
+            .add_streamer_subscription(&add_input("108", "主播乙"))
             .await
             .expect("second");
         let third = store
-            .add_subscription(&add_input("109", "主播丙"))
+            .add_streamer_subscription(&add_input("109", "主播丙"))
             .await
             .expect("third");
 
@@ -4156,11 +4781,11 @@ mod tests {
     async fn deleting_streamer_removes_her_schedules_links_and_suppressions() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first = store
-            .add_subscription(&add_input("105", "删除主播"))
+            .add_streamer_subscription(&add_input("105", "删除主播"))
             .await
             .expect("first");
         let second = store
-            .add_subscription(&add_input("106", "保留主播"))
+            .add_streamer_subscription(&add_input("106", "保留主播"))
             .await
             .expect("second");
         store
@@ -4202,7 +4827,7 @@ mod tests {
     async fn schedule_manual_lock_and_delete_suppression() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&add_input("102", "主播C"))
+            .add_streamer_subscription(&add_input("102", "主播C"))
             .await
             .expect("add");
         let start = Utc::now() + Duration::days(1);
@@ -4247,7 +4872,7 @@ mod tests {
     async fn schedule_range_hides_disabled_and_cancelled() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&add_input("103", "主播D"))
+            .add_streamer_subscription(&add_input("103", "主播D"))
             .await
             .expect("add");
         let start = Utc::now() + Duration::days(1);
@@ -4273,7 +4898,7 @@ mod tests {
         assert!(history[0].cancelled);
 
         store
-            .update_subscription(
+            .update_streamer_subscription(
                 streamer.id,
                 &UpdateSubscription {
                     schedule_enabled: Some(false),
@@ -4313,7 +4938,7 @@ mod tests {
     async fn streamer_refresh_metadata_emits_sync_changes() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&add_input("204", "同步元数据主播"))
+            .add_streamer_subscription(&add_input("204", "同步元数据主播"))
             .await
             .expect("streamer");
         let before = store
@@ -4401,11 +5026,11 @@ mod tests {
     async fn weekly_rule_creation_is_idempotent_by_caller_key() {
         let store = SqliteStore::in_memory().await.expect("db");
         let first_streamer = store
-            .add_subscription(&add_input("201", "周表甲"))
+            .add_streamer_subscription(&add_input("201", "周表甲"))
             .await
             .expect("first streamer");
         let second_streamer = store
-            .add_subscription(&add_input("202", "周表乙"))
+            .add_streamer_subscription(&add_input("202", "周表乙"))
             .await
             .expect("second streamer");
         let input = NewWeeklyScheduleRule {
@@ -4461,7 +5086,7 @@ mod tests {
     async fn update_schedule_clears_dangling_weekly_reference() {
         let store = SqliteStore::in_memory().await.expect("db");
         let streamer = store
-            .add_subscription(&add_input("205", "悬空周表主播"))
+            .add_streamer_subscription(&add_input("205", "悬空周表主播"))
             .await
             .expect("streamer");
         let (schedule, _) = store
@@ -4504,7 +5129,7 @@ mod tests {
     async fn live_session_and_schedule_lookup() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_subscription(&add_input("200", "乃琳"))
+            .add_streamer_subscription(&add_input("200", "乃琳"))
             .await
             .expect("streamer");
         let start = Utc::now() - Duration::minutes(5);
@@ -4555,10 +5180,346 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_revenue_summaries_include_idle_streamers_and_period_boundaries() {
+        let store = SqliteStore::in_memory().await.expect("store");
+        let first = store
+            .add_streamer_subscription(&add_input("301", "收入主播甲"))
+            .await
+            .expect("first streamer");
+        let second = store
+            .add_streamer_subscription(&add_input("302", "收入主播乙"))
+            .await
+            .expect("second streamer");
+        let idle = store
+            .add_streamer_subscription(&add_input("303", "暂无直播主播"))
+            .await
+            .expect("idle streamer");
+
+        insert_live_revenue_session(
+            &store,
+            first.id,
+            &first.name,
+            "30101",
+            test_time("2025-12-31T15:30:00Z"),
+            800,
+        )
+        .await;
+        insert_live_revenue_session(
+            &store,
+            first.id,
+            &first.name,
+            "30102",
+            test_time("2026-11-20T02:00:00Z"),
+            400,
+        )
+        .await;
+        insert_live_revenue_session(
+            &store,
+            first.id,
+            &first.name,
+            "30103",
+            test_time("2026-12-01T02:00:00Z"),
+            200,
+        )
+        .await;
+        insert_live_revenue_session(
+            &store,
+            first.id,
+            &first.name,
+            "30104",
+            test_time("2026-12-03T10:00:00Z"),
+            100,
+        )
+        .await;
+        insert_live_revenue_session(
+            &store,
+            second.id,
+            &second.name,
+            "30201",
+            test_time("2026-12-04T00:00:00Z"),
+            50,
+        )
+        .await;
+
+        let windows = RevenueWindows {
+            day: revenue_window("2026-12-03T16:00:00Z", "2026-12-04T16:00:00Z"),
+            week: revenue_window("2026-11-29T16:00:00Z", "2026-12-06T16:00:00Z"),
+            month: revenue_window("2026-11-30T16:00:00Z", "2026-12-31T16:00:00Z"),
+            year: revenue_window("2025-12-31T16:00:00Z", "2026-12-31T16:00:00Z"),
+        };
+        let summaries = store
+            .list_live_revenue_summaries(windows, None)
+            .await
+            .expect("revenue summaries");
+        assert_eq!(summaries.len(), 3);
+
+        let first_summary = summaries
+            .iter()
+            .find(|summary| summary.streamer_id == first.id)
+            .expect("first summary");
+        assert_eq!(first_summary.day_cents, 0);
+        assert_eq!(first_summary.week_cents, 300);
+        assert_eq!(first_summary.month_cents, 300);
+        assert_eq!(first_summary.year_cents, 700);
+        assert!(first_summary.last_updated_at.is_some());
+
+        let second_summary = summaries
+            .iter()
+            .find(|summary| summary.streamer_id == second.id)
+            .expect("second summary");
+        assert_eq!(second_summary.day_cents, 50);
+        assert_eq!(second_summary.week_cents, 50);
+        assert_eq!(second_summary.month_cents, 50);
+        assert_eq!(second_summary.year_cents, 50);
+
+        let idle_summary = summaries
+            .iter()
+            .find(|summary| summary.streamer_id == idle.id)
+            .expect("idle summary");
+        assert_eq!(idle_summary.day_cents, 0);
+        assert_eq!(idle_summary.week_cents, 0);
+        assert_eq!(idle_summary.month_cents, 0);
+        assert_eq!(idle_summary.year_cents, 0);
+        assert!(idle_summary.last_updated_at.is_none());
+
+        let filtered = store
+            .list_live_revenue_summaries(windows, Some(second.id))
+            .await
+            .expect("filtered revenue summary");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].streamer_id, second.id);
+        assert_eq!(filtered[0].year_cents, 50);
+    }
+
+    #[tokio::test]
+    async fn live_revenue_week_includes_previous_year_days() {
+        let store = SqliteStore::in_memory().await.expect("store");
+        let streamer = store
+            .add_streamer_subscription(&add_input("304", "跨年周主播"))
+            .await
+            .expect("streamer");
+        insert_live_revenue_session(
+            &store,
+            streamer.id,
+            &streamer.name,
+            "30401",
+            test_time("2025-12-30T02:00:00Z"),
+            900,
+        )
+        .await;
+
+        let windows = RevenueWindows {
+            day: revenue_window("2025-12-31T16:00:00Z", "2026-01-01T16:00:00Z"),
+            week: revenue_window("2025-12-28T16:00:00Z", "2026-01-04T16:00:00Z"),
+            month: revenue_window("2025-12-31T16:00:00Z", "2026-01-31T16:00:00Z"),
+            year: revenue_window("2025-12-31T16:00:00Z", "2026-12-31T16:00:00Z"),
+        };
+        let summaries = store
+            .list_live_revenue_summaries(windows, None)
+            .await
+            .expect("cross-year revenue summary");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].day_cents, 0);
+        assert_eq!(summaries[0].week_cents, 900);
+        assert_eq!(summaries[0].month_cents, 0);
+        assert_eq!(summaries[0].year_cents, 0);
+        assert!(summaries[0].last_updated_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn live_revenue_windows_include_start_and_exclude_end() {
+        let store = SqliteStore::in_memory().await.expect("store");
+        let streamer = store
+            .add_streamer_subscription(&add_input("305", "区间边界主播"))
+            .await
+            .expect("streamer");
+        let from = parse_ts("2026-11-01T16:00:00Z").unwrap();
+        let to = parse_ts("2026-11-02T16:00:00Z").unwrap();
+        for (room_id, started_at, amount) in [
+            ("30501", from - Duration::seconds(1), 200),
+            ("30502", from, 50),
+            ("30503", from + Duration::minutes(30), 25),
+            ("30504", to, 100),
+        ] {
+            insert_live_revenue_session(
+                &store,
+                streamer.id,
+                &streamer.name,
+                room_id,
+                started_at,
+                amount,
+            )
+            .await;
+        }
+
+        let window = RevenueWindow { from, to };
+        let summaries = store
+            .list_live_revenue_summaries(
+                RevenueWindows {
+                    day: window,
+                    week: window,
+                    month: window,
+                    year: window,
+                },
+                None,
+            )
+            .await
+            .expect("boundary revenue summaries");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].day_cents, 75);
+        assert_eq!(summaries[0].week_cents, 75);
+        assert_eq!(summaries[0].month_cents, 75);
+        assert_eq!(summaries[0].year_cents, 75);
+    }
+
+    #[tokio::test]
+    async fn reconciles_duplicate_toast_versions_in_session_list_and_schedule() {
+        let store = SqliteStore::in_memory().await.unwrap();
+        let streamer = store
+            .add_streamer_subscription(&add_input("200", "乃琳"))
+            .await
+            .unwrap();
+        let start = test_time("2026-11-03T11:00:00Z");
+        let (schedule, _) = store
+            .upsert_schedule(&new_schedule(streamer.id, start))
+            .await
+            .unwrap();
+        let session = store
+            .ensure_live_session(
+                streamer.id,
+                "12345",
+                &streamer.name,
+                "直播",
+                None,
+                start,
+                start,
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        for order in 1..=9 {
+            for command in ["GUARD_BUY", "USER_TOAST_MSG", "USER_TOAST_MSG_V2"] {
+                let counted = command == "GUARD_BUY";
+                let price = if counted {
+                    198_000
+                } else if order == 9 {
+                    138_000
+                } else {
+                    168_000
+                };
+                events.push(LiveRevenueEvent {
+                    command,
+                    captured_at: start,
+                    occurred_at: None,
+                    name: "舰长".to_owned(),
+                    uid: Some(order.to_string()),
+                    quantity: Some(1),
+                    raw_price: Some(price.to_string()),
+                    raw_total_coin: None,
+                    coin_type: None,
+                    gift_id: None,
+                    guard_level: Some(3),
+                    accounted_cents: if counted { 19_800 } else { 0 },
+                    guard_details: Some(GuardRevenueDetails {
+                        start_time: Some(start.timestamp() + i64::from(order)),
+                        timestamp: None,
+                        payflow_id: (!counted).then(|| format!("flow-{order}")),
+                        source: None,
+                        op_type: None,
+                        unit: None,
+                        counted: counted.then_some(true),
+                    }),
+                });
+            }
+        }
+        let stats = LiveSessionStats {
+            guard_count: 9,
+            guard_revenue_cents: 178_200,
+            gift_revenue_cents: 114_210,
+            super_chat_revenue_cents: 200_200,
+            revenue_cents: 492_610,
+            ..Default::default()
+        };
+        store
+            .update_live_session_stats_with_revenue(session.id, &stats, &events)
+            .await
+            .unwrap();
+        let legacy = store
+            .ensure_live_session(
+                streamer.id,
+                "12345",
+                &streamer.name,
+                "历史直播",
+                None,
+                start - Duration::days(1),
+                start - Duration::days(1),
+            )
+            .await
+            .unwrap();
+        store
+            .update_live_session_stats(legacy.id, &stats)
+            .await
+            .unwrap();
+
+        let by_schedule = store
+            .find_live_session_for_schedule(schedule.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let by_list = store
+            .list_live_sessions(Some(streamer.id), 10)
+            .await
+            .unwrap();
+        for row in [&by_schedule, &by_list[0]] {
+            assert_eq!(row.id, session.id);
+            assert_eq!(row.guard_revenue_cents, 148_200);
+            assert_eq!(row.revenue_cents, 462_610);
+            assert_eq!(row.guard_count, 9);
+            assert_eq!(row.gift_revenue_cents, 114_210);
+            assert_eq!(row.super_chat_revenue_cents, 200_200);
+        }
+        for row in [
+            &by_list[1],
+            &store.get_live_session(session.id).await.unwrap(),
+        ] {
+            assert_eq!(row.guard_revenue_cents, 178_200);
+            assert_eq!(row.revenue_cents, 492_610);
+        }
+        let revenue_from = start - Duration::days(2);
+        let revenue_to = start + Duration::days(2);
+        let summaries = store
+            .list_live_revenue_summaries(
+                RevenueWindows {
+                    day: RevenueWindow {
+                        from: revenue_from,
+                        to: revenue_to,
+                    },
+                    week: RevenueWindow {
+                        from: revenue_from,
+                        to: revenue_to,
+                    },
+                    month: RevenueWindow {
+                        from: revenue_from,
+                        to: revenue_to,
+                    },
+                    year: RevenueWindow {
+                        from: revenue_from,
+                        to: revenue_to,
+                    },
+                },
+                Some(streamer.id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].day_cents, 955_220);
+    }
+
+    #[tokio::test]
     async fn reopening_finished_live_session_keeps_counters() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_subscription(&add_input("203", "重开主播"))
+            .add_streamer_subscription(&add_input("203", "重开主播"))
             .await
             .expect("streamer");
         let start = Utc::now() - Duration::minutes(10);
@@ -4627,7 +5588,7 @@ mod tests {
     async fn stream_restart_with_new_start_time_merges_into_previous_session() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_subscription(&add_input("205", "断流主播"))
+            .add_streamer_subscription(&add_input("205", "断流主播"))
             .await
             .expect("streamer");
         let first_start = Utc::now() - Duration::minutes(30);
@@ -4717,7 +5678,7 @@ mod tests {
     async fn stream_restart_after_merge_window_stays_a_new_session() {
         let store = SqliteStore::in_memory().await.expect("store");
         let streamer = store
-            .add_subscription(&add_input("206", "换场主播"))
+            .add_streamer_subscription(&add_input("206", "换场主播"))
             .await
             .expect("streamer");
         let first_start = Utc::now() - Duration::minutes(60);

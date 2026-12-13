@@ -1,6 +1,6 @@
 name: Android
 
-# Android APK 构建：只产出“服务器模式”客户端。
+# Android APK 构建：只产出“服务器模式”客户端，并按真机 ABI 拆分、裁剪 release 符号。
 #
 # 触发：
 #   - workflow_dispatch：手动构建（任意分支，用于验证 gen/android 工程壳能否生成）
@@ -43,6 +43,9 @@ jobs:
     name: 构建 Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      # 发布 APK 不保留 .symtab/.strtab；按当前包估算，每个 ABI 可省约 7–9 MiB。
+      CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - name: 检出源码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -98,13 +101,14 @@ jobs:
           } >> "$GITHUB_ENV"
           printf 'SDK/NDK 已就绪：%s\n' "$ndk_dir"
 
-      # 三个目标对应 Android ABI：aarch64 → arm64-v8a，armv7 → armeabi-v7a，
-      # x86_64 → x86_64（模拟器）。与 docs/22-android-client.md 第 4 节的 ABI 表一致。
+      # 用户发布只构建两个真机 ABI：
+      # aarch64 → arm64-v8a，armv7 → armeabi-v7a。
+      # x86/x86_64 仅供模拟器，不进入发布包；需要时另开手动构建。
       - name: 安装 Rust 工具链与 Android 目标
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
 
       - name: Rust 缓存
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -169,11 +173,60 @@ jobs:
           fi
           echo "key.properties 已就绪（内容不打印），签名由 app/build.gradle.kts 的 signingConfigs 应用。"
 
-      - name: 构建 APK
+      - name: 构建并拆分 APK
         shell: bash
         run: |
           set -euo pipefail
-          npx tauri android build --apk
+          npx tauri android build --apk --target aarch64 armv7 --split-per-abi
+
+      - name: 检查 APK ABI、体积与符号
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort)
+          if [ "${#apks[@]}" -ne 2 ]; then
+            printf '预期只产出 2 个 APK，实际 %s 个：\n' "${#apks[@]}" >&2
+            printf '  %s\n' "${apks[@]}" >&2
+            exit 1
+          fi
+
+          readelf_bin="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if [ ! -x "$readelf_bin" ]; then
+            echo "找不到 NDK llvm-readelf：$readelf_bin" >&2
+            exit 1
+          fi
+
+          for apk in "${apks[@]}"; do
+            abis="$(unzip -Z1 "$apk" | awk -F/ '$1 == "lib" && NF >= 3 { print $2 }' | sort -u | paste -sd, -)"
+            case "$abis" in
+              arm64-v8a|armeabi-v7a) ;;
+              *)
+                echo "$apk 包含非发布 ABI：${abis:-无}" >&2
+                exit 1
+                ;;
+            esac
+
+            bytes="$(stat -c '%s' "$apk")"
+            if [ "$bytes" -gt $((40 * 1024 * 1024)) ]; then
+              printf '%s 体积异常：%s 字节，超过 40 MiB\n' "$apk" "$bytes" >&2
+              exit 1
+            fi
+
+            tmp_dir="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp_dir"' EXIT
+            unzip -q "$apk" 'lib/*/*.so' -d "$tmp_dir"
+            while IFS= read -r -d '' so; do
+              sections="$("$readelf_bin" -S "$so")"
+              if grep -Eq '\.(symtab|strtab)' <<< "$sections"; then
+                echo "$apk 中的 ${so#"$tmp_dir/"} 未裁剪 .symtab/.strtab" >&2
+                exit 1
+              fi
+            done < <(find "$tmp_dir" -type f -name '*.so' -print0)
+            rm -rf -- "$tmp_dir"
+            trap - EXIT
+
+            printf 'OK: %s (%s MiB, ABI=%s)\n' "$apk" "$((bytes / 1024 / 1024))" "$abis"
+          done
 
       # 仓库现有 server-binary.yml 也用 @v4；补到 SHA 后替换本行。
       - name: 上传 APK
@@ -181,7 +234,8 @@ jobs:
         with:
           name: oshical-android-apk
           path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 14
 
 # 后续若要像 release.yml 那样把 APK 挂到 Release，再加一个 publish job，

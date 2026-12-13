@@ -1708,7 +1708,7 @@ mod tests {
 
     async fn add_streamer(store: &SqliteStore, mid: &str, name: &str) -> Streamer {
         store
-            .add_subscription(&AddSubscription {
+            .add_streamer_subscription(&AddSubscription {
                 mid: mid.to_owned(),
                 name: Some(name.to_owned()),
                 avatar_url: None,
@@ -1773,7 +1773,7 @@ mod tests {
             .await
             .expect("weekly rule");
         store
-            .update_subscription(
+            .update_streamer_subscription(
                 streamer.id,
                 &UpdateSubscription {
                     schedule_enabled: Some(true),
@@ -1952,7 +1952,7 @@ mod tests {
         assert_eq!(store.latest_sync_seq().await.unwrap(), latest);
 
         store
-            .update_subscription(
+            .update_streamer_subscription(
                 streamer.id,
                 &UpdateSubscription {
                     schedule_enabled: Some(false),
