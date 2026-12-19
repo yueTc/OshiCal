@@ -525,7 +525,7 @@ export function saveAppearanceSettings(settings: AppearanceSettings): void {
   }
 }
 
-export function applyAppearance(settings: AppearanceSettings): void {
+export function applyAppearance(settings: AppearanceSettings, { nativeMaterial = true } = {}): void {
   if (typeof document === "undefined") {
     return;
   }
@@ -584,7 +584,7 @@ export function applyAppearance(settings: AppearanceSettings): void {
   root.dataset.appearanceShell = "__TAURI_INTERNALS__" in window ? "tauri" : "web";
   root.dataset.appearanceTone = contrast.backgroundIsDark ? "dark" : "light";
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", palette.bg);
-  applyNativeWindowMaterial(normalized.style, root);
+  if (nativeMaterial) applyNativeWindowMaterial(normalized.style, root);
   if (mainContent) {
     window.requestAnimationFrame(() => {
       if (mainContent.isConnected) {

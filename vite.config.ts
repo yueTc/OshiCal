@@ -17,6 +17,9 @@ export default defineConfig({
   resolve: {
     extensions: [".tsx", ".ts", ".jsx", ".js", ".json"]
   },
-  build: { target: "es2022" }
+  build: {
+    target: "es2022",
+    rolldownOptions: { input: ["index.html", "tray.html"] },
+  }
 });
 

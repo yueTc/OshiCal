@@ -1,0 +1,95 @@
+html.tray-page, html.tray-page body, .tray-page #root {
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  user-select: none;
+}
+
+/* Keep the live list scrollable independently of the action row.
+   The fixed rows and outer spacing total 108px (see tray_popup::bounds). */
+.tray-page .tray-panel {
+  inset: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 31px minmax(0, 1fr) 9px 38px;
+  overflow: hidden;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 2px 8px rgba(var(--shadow-rgb), .18);
+  font-size: 13px;
+}
+
+.tray-panel::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--material-card-bg, transparent);
+}
+
+.tray-panel button {
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.tray-panel button:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+  background: var(--surface-soft);
+}
+
+.tray-room > svg {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--faint);
+}
+
+.tray-room:hover > svg { color: var(--primary-strong); }
+.tray-divider { margin: 4px 8px; background: var(--border); }
+
+.tray-caption {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding-inline: 9px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.tray-caption svg { color: var(--live); }
+.tray-caption span {
+  padding: 0 6px;
+  border-radius: 9px;
+  line-height: 17px;
+  color: var(--primary-strong);
+  background: var(--primary-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.tray-rooms {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.tray-empty, .tray-room { height: 40px; }
+.tray-empty {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+.tray-room .mini-creator-name { color: var(--text); }
+.tray-room .avatar-live { box-shadow: 0 0 0 2px rgba(22, 164, 107, .14); }
+.tray-room .live-dot { border-color: var(--surface); }
+
+.tray-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; }
+.tray-actions button { justify-content: center; gap: 5px; padding-inline: 4px; white-space: nowrap; }
+.tray-actions svg { color: var(--primary-strong); }
+.tray-actions .tray-quit, .tray-quit svg { color: var(--muted); }
+.tray-actions .tray-quit:is(:hover, :focus-visible) {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+.tray-quit:is(:hover, :focus-visible) svg { color: inherit; }

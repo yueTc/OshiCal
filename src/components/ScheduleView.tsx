@@ -1300,7 +1300,7 @@ export default function ScheduleView({
                 {schedule.endAt ? <small>{timeLabel(schedule.endAt)}</small> : null}
               </span>
             ) : null}
-            <h3>{schedule.title}</h3>
+            <h3 title={schedule.title}>{schedule.title}</h3>
           </div>
           {showMetadata ? (
             <div className="schedule-meta">

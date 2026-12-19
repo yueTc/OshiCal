@@ -1,4 +1,4 @@
-//! Native tray live list, independent of the main WebView and of network live polling.
+//! Tray live list, independent of the main WebView and of network live polling.
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::time::{Duration, Instant};
@@ -7,9 +7,12 @@ use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use oshical_core::{load_settings, DataMode, LiveStatus};
+use serde::Serialize;
 use tauri::image::Image;
+use tauri::ipc::Channel;
 use tauri::menu::{IconMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::watch;
 
 use crate::{map_error, open_external_url, server_cache_key, server_cache_store, DesktopState};
 
@@ -20,7 +23,66 @@ const AVATAR_LIMIT: usize = 128;
 const AVATAR_BYTES: usize = 1024 * 1024;
 const AVATAR_BASE64_BYTES: usize = AVATAR_BYTES.div_ceil(3) * 4;
 const AVATAR_RETRY: Duration = Duration::from_secs(300);
-type AvatarCache = HashMap<String, (Instant, Option<Image<'static>>)>;
+type AvatarCache = HashMap<String, (Instant, Option<CachedAvatar>)>;
+
+struct CachedAvatar {
+    icon: Image<'static>,
+    data_url: String,
+}
+
+impl CachedAvatar {
+    fn new(icon: Image<'static>) -> Option<Self> {
+        let mut png = Vec::new();
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            icon.rgba(),
+            icon.width(),
+            icon.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        Some(Self {
+            icon,
+            data_url: format!("data:image/png;base64,{encoded}"),
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct TrayMenu {
+    message: Option<&'static str>,
+    entries: Vec<TrayEntry>,
+}
+
+#[derive(Serialize)]
+struct TrayEntry {
+    id: String,
+    name: String,
+    enabled: bool,
+    avatar: Option<String>,
+}
+
+fn popup_menu(snapshot: &Snapshot, avatars: &AvatarCache) -> TrayMenu {
+    let entries = snapshot
+        .entries
+        .iter()
+        .map(|entry| TrayEntry {
+            id: snapshot.item_id(entry),
+            name: entry.label.clone(),
+            enabled: entry.url.is_some(),
+            avatar: avatars
+                .get(&entry.avatar)
+                .and_then(|(_, avatar)| avatar.as_ref())
+                .map(|avatar| avatar.data_url.clone()),
+        })
+        .collect();
+    TrayMenu {
+        message: snapshot.message,
+        entries,
+    }
+}
+
 type AvatarDownload = BoxFuture<'static, (String, Option<Image<'static>>)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +134,6 @@ impl Snapshot {
 }
 
 fn menu_label(name: &str) -> String {
-    // Native Windows menu labels interpret ampersands as mnemonics and tabs as shortcuts.
     let clean: String = name
         .chars()
         .filter(|character| !character.is_control())
@@ -85,7 +146,7 @@ fn menu_label(name: &str) -> String {
     if trimmed.chars().count() > 48 {
         text.push('…');
     }
-    text.replace('&', "&&")
+    text
 }
 
 fn live_url(value: Option<&str>) -> Option<String> {
@@ -191,11 +252,11 @@ fn build_menu(
             // A loading/invalid avatar stays blank; the app logo is not the streamer's face.
             let icon = avatars
                 .get(&entry.avatar)
-                .and_then(|(_, image)| image.clone());
+                .and_then(|(_, avatar)| avatar.as_ref().map(|a| a.icon.clone()));
             let item = IconMenuItem::with_id(
                 app,
                 snapshot.item_id(entry),
-                &entry.label,
+                entry.label.replace('&', "&&"),
                 entry.url.is_some(),
                 icon,
                 None::<&str>,
@@ -301,7 +362,7 @@ async fn download_avatar(client: Option<reqwest::Client>, url: &str) -> Option<I
         .ok()?
 }
 
-pub(crate) fn start(app: AppHandle) {
+pub(crate) fn start(app: AppHandle, mut updates: watch::Receiver<Option<Channel<TrayMenu>>>) {
     tauri::async_runtime::spawn(async move {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -315,10 +376,16 @@ pub(crate) fn start(app: AppHandle) {
         let mut downloads: FuturesUnordered<AvatarDownload> = FuturesUnordered::new();
         let mut snapshot = Snapshot::message("正在读取直播状态…");
         let mut dirty = true;
+        let mut panel = None;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                result = updates.changed() => {
+                    if result.is_err() { break; }
+                    panel = updates.borrow_and_update().clone();
+                    dirty = true;
+                }
                 _ = ticker.tick() => {
                     let next = match current_snapshot(&app).await {
                         Ok(snapshot) => snapshot,
@@ -333,7 +400,7 @@ pub(crate) fn start(app: AppHandle) {
                 }
                 Some((url, icon)) = downloads.next(), if !downloads.is_empty() => {
                     loading.remove(&url);
-                    avatars.insert(url, (Instant::now(), icon));
+                    avatars.insert(url, (Instant::now(), icon.and_then(CachedAvatar::new)));
                     dirty = true;
                 }
             }
@@ -364,13 +431,19 @@ pub(crate) fn start(app: AppHandle) {
                 }));
             }
             if dirty {
-                let result = build_menu(&app, &snapshot, &avatars).and_then(|menu| {
-                    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-                        tray.set_menu(Some(menu))
-                    } else {
-                        Ok(())
-                    }
-                });
+                let result = if let Some(channel) = &panel {
+                    channel
+                        .send(popup_menu(&snapshot, &avatars))
+                        .and_then(|()| crate::tray_popup::set_rows(&app, snapshot.entries.len()))
+                } else {
+                    build_menu(&app, &snapshot, &avatars).and_then(|menu| {
+                        if let Some(tray) = app.tray_by_id(TRAY_ID) {
+                            tray.set_menu(Some(menu))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                };
                 match result {
                     Ok(()) => dirty = false,
                     Err(error) => tracing::warn!(%error, "更新托盘直播菜单失败"),
@@ -424,13 +497,46 @@ mod tests {
     }
 
     #[test]
-    fn menu_labels_escape_mnemonics_and_control_characters() {
-        assert_eq!(menu_label("  A&B\t\r\n主播 "), "A&&B主播");
+    fn menu_labels_preserve_ampersands_and_strip_control_characters() {
+        assert_eq!(menu_label("  A&B\t\r\n主播 "), "A&B主播");
         assert_eq!(menu_label("\n\t"), "未命名主播");
         assert_eq!(
             menu_label(&"推".repeat(49)),
             format!("{}…", "推".repeat(48))
         );
+    }
+
+    #[test]
+    fn panel_only_receives_cached_thumbnails_and_opaque_actions() {
+        let snapshot = Snapshot::from_statuses(
+            "local".into(),
+            vec![
+                status(1, "A&B", true, Some("https://live.bilibili.com/123")),
+                status(2, "无房间", true, None),
+            ],
+        );
+        let menu = popup_menu(&snapshot, &HashMap::new());
+        assert!(menu.entries[0].enabled);
+        assert_eq!(menu.entries[0].name, "A&B");
+        assert!(menu.entries[0].avatar.is_none());
+        assert!(!menu.entries[1].enabled);
+        let mut avatars = HashMap::new();
+        avatars.insert(
+            snapshot.entries[0].avatar.clone(),
+            (
+                Instant::now(),
+                CachedAvatar::new(Image::new_owned(vec![255; 4], 1, 1)),
+            ),
+        );
+        let menu = popup_menu(&snapshot, &avatars);
+        assert!(menu.entries[0]
+            .avatar
+            .as_ref()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        let json = serde_json::to_string(&menu).unwrap();
+        assert!(!json.contains("https://"));
+        assert_eq!(menu.entries[0].id, snapshot.item_id(&snapshot.entries[0]));
     }
 
     #[test]

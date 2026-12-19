@@ -1,6 +1,7 @@
 mod local_maintenance;
 mod sync_client;
 mod tray_live;
+mod tray_popup;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -370,6 +371,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            tray_popup::subscribe_tray,
+            tray_popup::tray_action,
             bootstrap,
             search_accounts,
             add_subscription,
@@ -477,37 +480,45 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .tooltip("推历 OshiCal · 直播日程")
         .on_tray_icon_event(|tray, event| {
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
+            if let TrayIconEvent::Click {
+                button,
+                button_state: MouseButtonState::Up,
+                position,
+                ..
+            } = event
+            {
+                match button {
+                    MouseButton::Left => show_main_window(tray.app_handle()),
+                    MouseButton::Right => tray_popup::show(tray.app_handle(), position),
+                    _ => {}
                 }
-            ) {
-                show_main_window(tray.app_handle());
             }
         })
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => show_main_window(app),
-            "refresh" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = run_refresh_action(&app).await {
-                        let _ = app.emit("monitor-error", error);
-                    }
-                });
-            }
-            "quit" => app.exit(0),
-            id if tray_live::is_live_item(id) => tray_live::open_live_room(app, id),
-            _ => {}
-        });
+        .on_menu_event(|app, event| handle_tray_action(app, event.id().as_ref()));
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
     builder.build(app)?;
-    tray_live::start(app.clone());
+    let updates = tray_popup::setup(app);
+    tray_live::start(app.clone(), updates);
     Ok(())
+}
+
+fn handle_tray_action(app: &AppHandle, id: &str) {
+    match id {
+        "open" => show_main_window(app),
+        "refresh" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = run_refresh_action(&app).await {
+                    let _ = app.emit("monitor-error", error);
+                }
+            });
+        }
+        "quit" => app.exit(0),
+        id if tray_live::is_live_item(id) => tray_live::open_live_room(app, id),
+        _ => {}
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
